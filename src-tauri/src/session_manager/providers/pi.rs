@@ -5,30 +5,35 @@ pub(crate) const MAX_TREE_ENTRIES: usize = 500_000;
 pub(crate) const MAX_TREE_ID_BYTES: usize = 256;
 pub(crate) const MAX_SESSION_BYTES: u64 = 128 * 1024 * 1024;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionLayout {
     Flat,
     ProjectDirectories,
 }
 
-pub(crate) fn session_files() -> Result<Vec<PathBuf>, String> {
-    let root = if let Some(raw) = std::env::var_os("PI_CODING_AGENT_SESSION_DIR") {
-        if !raw.is_empty() {
-            PathBuf::from(raw)
-        } else {
-            crate::pi_config::get_pi_agent_dir().join("sessions")
-        }
-    } else {
-        crate::pi_config::get_pi_agent_dir().join("sessions")
-    };
+pub(crate) fn session_root(omp: bool) -> PathBuf {
+    if let Some(dir) = std::env::var_os("PI_CODING_AGENT_SESSION_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if omp {
+        let base = crate::config::client_dir("PI_CODING_AGENT_DIR", ".omp/agent");
+        return base.join("sessions");
+    }
+    crate::pi_config::get_pi_agent_dir().join("sessions")
+}
 
+pub(crate) fn session_files() -> Result<Vec<PathBuf>, String> {
+    session_files_for(&session_root(false))
+}
+
+pub(crate) fn session_files_for(root: &Path) -> Result<Vec<PathBuf>, String> {
     if !root.exists() {
         return Ok(Vec::new());
     }
 
     let mut files = Vec::new();
-    collect_jsonl_files(&root, SessionLayout::ProjectDirectories, &mut files, false);
+    collect_jsonl_files(root, SessionLayout::ProjectDirectories, &mut files, false);
+    collect_jsonl_files(root, SessionLayout::Flat, &mut files, false);
     let mut children = Vec::new();
     for session in &files {
         collect_child_session_files(&session.with_extension(""), &mut children);

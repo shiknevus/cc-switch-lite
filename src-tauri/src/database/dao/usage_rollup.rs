@@ -60,7 +60,6 @@ impl Database {
     /// then delete the aggregated detail rows.
     /// Returns the number of deleted detail rows.
     pub fn rollup_and_prune(&self, retain_days: i64) -> Result<u64, AppError> {
-        let retain_days = retain_days.clamp(1, 3650);
         let cutoff = compute_local_midnight_cutoff(Local::now(), retain_days)?;
         let conn = lock_conn!(self.conn);
 
@@ -138,16 +137,16 @@ impl Database {
                 COALESCE(old.cache_read_tokens, 0) + new_cr,
                 COALESCE(old.cache_creation_tokens, 0) + new_cc,
                 {INPUT_TOKEN_SEMANTICS_FRESH},
-                decimal_add(COALESCE(old.total_cost_usd, '0'), new_cost),
+                CAST(COALESCE(CAST(old.total_cost_usd AS REAL), 0) + new_cost AS TEXT),
                 CASE WHEN COALESCE(old.request_count, 0) + new_req > 0
-                    THEN CAST(ROUND((COALESCE(old.avg_latency_ms, 0) * COALESCE(old.request_count, 0)
+                    THEN (COALESCE(old.avg_latency_ms, 0) * COALESCE(old.request_count, 0)
                           + new_lat * new_req)
-                         / (COALESCE(old.request_count, 0) + new_req)) AS INTEGER)
+                         / (COALESCE(old.request_count, 0) + new_req)
                     ELSE 0 END
             FROM (
                 SELECT
                     date(l.created_at, 'unixepoch', 'localtime') as d,
-                    l.app_type as a, l.provider_id as p, COALESCE(l.model, 'unknown') as m,
+                    l.app_type as a, l.provider_id as p, l.model as m,
                     COALESCE(l.request_model, '') as rm,
                     COALESCE(l.pricing_model, '') as pm,
                     COUNT(*) as new_req,
@@ -156,10 +155,10 @@ impl Database {
                     COALESCE(SUM(l.output_tokens), 0) as new_out,
                     COALESCE(SUM(l.cache_read_tokens), 0) as new_cr,
                     COALESCE(SUM(l.cache_creation_tokens), 0) as new_cc,
-                    COALESCE(decimal_sum(l.total_cost_usd), 0) as new_cost,
+                    COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) as new_cost,
                     COALESCE(AVG(l.latency_ms), 0) as new_lat
                 FROM proxy_request_logs l
-                WHERE l.created_at < ?1 AND date(l.created_at, 'unixepoch', 'localtime') IS NOT NULL AND {effective_filter}
+                WHERE l.created_at < ?1 AND {effective_filter}
                 GROUP BY d, a, p, m, rm, pm
             ) agg
             LEFT JOIN usage_daily_rollups old
@@ -170,6 +169,19 @@ impl Database {
 
         conn.execute(&aggregation_sql, [cutoff])
             .map_err(|e| AppError::Database(format!("Rollup aggregation failed: {e}")))?;
+
+        // Ensure legacy session rows created before durable dedup tombstones
+        // cannot be re-imported if an archived session file is touched later.
+        // Grok Build 会话明细（尤其 1.x 导入器写入的存量行）同样要在剪枝前留下收据，
+        // 否则 2.0 usage.json 整份重读时会把已汇总的轮次当新轮次再插一次。
+        conn.execute(
+            "INSERT OR IGNORE INTO session_usage_dedup (data_source, request_id, semantic_id, has_entry_id)
+             SELECT data_source, request_id, request_id, 1
+             FROM proxy_request_logs
+             WHERE created_at < ?1 AND data_source IN ('gemini_session', 'grok_session')",
+            [cutoff],
+        )
+        .map_err(|e| AppError::Database(format!("Recording session dedup tombstones failed: {e}")))?;
 
         // INSERT uses the effective-log filter to exclude duplicate session rows.
         // DELETE intentionally prunes all old details so those duplicates are discarded.
@@ -514,6 +526,59 @@ mod tests {
             (total_cost - 5.0).abs() < 1e-6,
             "expected backfilled cost 5.0, got {total_cost}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_rollup_records_grok_session_dedup_tombstones() -> Result<(), AppError> {
+        // 合并后的 tombstone SQL 必须同时覆盖旧来源 gemini_session 与新来源 grok_session，
+        // 只给被剪掉的旧行补收据，近 30 天的行不补。
+        let db = Database::memory()?;
+        let old_ts = chrono::Utc::now().timestamp() - 40 * 86400;
+        let recent_ts = chrono::Utc::now().timestamp() - 86400;
+        {
+            let conn = crate::database::lock_conn!(db.conn);
+            for (id, source, app, ts) in [
+                (
+                    "grok_session:sess:turn:grok-4.5-build",
+                    "grok_session",
+                    "grokbuild",
+                    old_ts,
+                ),
+                ("grok-recent", "grok_session", "grokbuild", recent_ts),
+                (
+                    "gemini_session:sess:msg-old",
+                    "gemini_session",
+                    "gemini",
+                    old_ts,
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, request_model,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        total_cost_usd, latency_ms, status_code, created_at, data_source
+                    ) VALUES (?1, '_s', ?2, 'm', 'm', 100, 20, 0, 0, '0.01', 0, 200, ?3, ?4)",
+                    rusqlite::params![id, app, ts, source],
+                )?;
+            }
+        }
+        assert_eq!(db.rollup_and_prune(30)?, 2);
+        let conn = crate::database::lock_conn!(db.conn);
+        let (grok_old, grok_recent, gemini_old): (i64, i64, i64) = conn.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM session_usage_dedup
+                 WHERE data_source = 'grok_session' AND request_id = 'grok_session:sess:turn:grok-4.5-build'),
+                (SELECT COUNT(*) FROM session_usage_dedup
+                 WHERE data_source = 'grok_session' AND request_id = 'grok-recent'),
+                (SELECT COUNT(*) FROM session_usage_dedup
+                 WHERE data_source = 'gemini_session' AND request_id = 'gemini_session:sess:msg-old')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(grok_old, 1);
+        assert_eq!(grok_recent, 0);
+        assert_eq!(gemini_old, 1);
         Ok(())
     }
 

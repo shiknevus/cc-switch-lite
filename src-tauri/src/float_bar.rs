@@ -18,12 +18,55 @@ use crate::store::AppState;
 
 pub const FLOAT_BAR_LABEL: &str = "float_bar";
 pub const FLOAT_BAR_WIDTH_EXPANDED: f64 = 720.0;
-pub const FLOAT_BAR_WIDTH_COLLAPSED: f64 = 184.0;
-pub const FLOAT_BAR_HEIGHT_EXPANDED: f64 = 52.0;
-pub const FLOAT_BAR_HEIGHT_COLLAPSED: f64 = 12.0;
+pub const FLOAT_BAR_WIDTH_COLLAPSED: f64 = 92.0;
+pub const FLOAT_BAR_HEIGHT_EXPANDED: f64 = 46.0;
+pub const FLOAT_BAR_HEIGHT_COLLAPSED: f64 = 3.0;
 
-/// 缓存用户拖动后的中心 X 坐标，收缩与展开时围绕该中心点等距伸缩，绝不跳回屏幕正中央
-static FLOAT_BAR_CENTER_X: Mutex<Option<f64>> = Mutex::new(None);
+// Keep the grip's anchor separate from the expanded window's clamped left edge.
+#[derive(Default)]
+struct BarPlacement {
+    anchor: Option<f64>,
+    last_left: Option<f64>,
+}
+
+static PLACEMENT: Mutex<BarPlacement> = Mutex::new(BarPlacement {
+    anchor: None,
+    last_left: None,
+});
+
+impl BarPlacement {
+    fn align(
+        &mut self,
+        mode: &str,
+        screen_left: f64,
+        screen_width: f64,
+        width: f64,
+        current: Option<(f64, f64)>,
+    ) -> f64 {
+        // On first placement the OS reports a provisional position. Only a move
+        // since our last placement indicates a drag (allow for DPI rounding).
+        if let (Some(last), Some((left, size))) = (self.last_left, current) {
+            if (last - left).abs() > 1.0 && size > 0.0 {
+                self.anchor = Some(left + size / 2.0);
+            }
+        }
+
+        let right = screen_left + screen_width;
+        let edge = FLOAT_BAR_WIDTH_COLLAPSED / 2.0 + 10.0;
+        let anchor = self
+            .anchor
+            .filter(|x| (screen_left..right).contains(x))
+            .unwrap_or_else(|| match mode {
+                "top_left" => screen_left + edge,
+                "top_right" => right - edge,
+                _ => screen_left + screen_width / 2.0,
+            });
+        let left = (anchor - width / 2.0).clamp(screen_left, (right - width).max(screen_left));
+        self.anchor = Some(anchor);
+        self.last_left = Some(left);
+        left
+    }
+}
 
 #[cfg(target_os = "windows")]
 static APP_HANDLE: Mutex<Option<AppHandle>> = Mutex::new(None);
@@ -69,51 +112,45 @@ pub fn align_float_bar_to_screen(
         FLOAT_BAR_HEIGHT_COLLAPSED
     };
 
-    let monitor = window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten());
-
-    let Some(monitor) = monitor else { return; };
-
-    let scale = monitor.scale_factor();
-    let mon_pos = monitor.position();
-    let mon_size = monitor.size();
-
-    let mon_x = mon_pos.x as f64 / scale;
-    let mon_y = mon_pos.y as f64 / scale;
-    let mon_w = mon_size.width as f64 / scale;
-
-    let mut saved_center = FLOAT_BAR_CENTER_X.lock().unwrap();
-
-    // 检查窗口当前实际物理位置（用户可能刚拖拽放置）
-    let current_center = if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
-        let curr_x = pos.x as f64 / scale;
-        let curr_w = size.width as f64 / scale;
-        if curr_w > 50.0 && curr_x >= (mon_x - 300.0) && curr_x <= (mon_x + mon_w + 300.0) {
-            Some(curr_x + curr_w / 2.0)
-        } else {
-            None
-        }
-    } else {
-        None
+    let restored = {
+        let position = PLACEMENT.lock().unwrap();
+        position.anchor.filter(|_| position.last_left.is_none())
     };
-
-    let center_x = current_center
-        .or(*saved_center)
-        .unwrap_or_else(|| {
-            match position_mode {
-                "top_right" => mon_x + mon_w - width / 2.0 - 24.0,
-                "top_left" => mon_x + width / 2.0 + 24.0,
-                _ => mon_x + mon_w / 2.0, // default top_center
-            }
-        });
-
-    *saved_center = Some(center_x);
-
-    let target_x = (center_x - width / 2.0).clamp(mon_x, (mon_x + mon_w - width).max(mon_x));
-    let target_y = mon_y;
+    let monitor = restored
+        .and_then(|x| {
+            window
+                .available_monitors()
+                .ok()?
+                .into_iter()
+                .find(|monitor| {
+                    let area = monitor.work_area();
+                    let left = f64::from(area.position.x);
+                    (left..left + f64::from(area.size.width))
+                        .contains(&(x * monitor.scale_factor()))
+                })
+        })
+        .or_else(|| window.current_monitor().ok().flatten())
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let area = monitor.work_area();
+    let available = f64::from(area.size.width) / scale;
+    let width = width.min(available);
+    let current = window
+        .outer_position()
+        .ok()
+        .zip(window.outer_size().ok())
+        .map(|(pos, size)| (f64::from(pos.x) / scale, f64::from(size.width) / scale));
+    let target_x = PLACEMENT.lock().unwrap().align(
+        position_mode,
+        f64::from(area.position.x) / scale,
+        available,
+        width,
+        current,
+    );
+    let target_y = f64::from(area.position.y) / scale;
 
     let _ = window.set_size(LogicalSize::new(width, height));
     let _ = window.set_position(LogicalPosition::new(target_x, target_y));
@@ -138,7 +175,12 @@ pub fn setup_float_bar(app: &AppHandle) {
         if let Ok(raw_hwnd) = window.hwnd() {
             let hwnd: HWND = raw_hwnd.0 as _;
             unsafe {
-                SetWindowSubclass(hwnd, Some(float_bar_subclass_proc), FLOAT_BAR_SUBCLASS_ID, 0);
+                SetWindowSubclass(
+                    hwnd,
+                    Some(float_bar_subclass_proc),
+                    FLOAT_BAR_SUBCLASS_ID,
+                    0,
+                );
             }
         }
     }
@@ -146,8 +188,7 @@ pub fn setup_float_bar(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         if let Ok(Some(saved)) = state.db.get_setting("float_bar_center_x") {
             if let Ok(x) = saved.parse::<f64>() {
-                let mut lock = FLOAT_BAR_CENTER_X.lock().unwrap();
-                *lock = Some(x);
+                PLACEMENT.lock().unwrap().anchor = Some(x);
             }
         }
     }
@@ -155,7 +196,13 @@ pub fn setup_float_bar(app: &AppHandle) {
     let (enabled, pinned, position) = app
         .try_state::<AppState>()
         .and_then(|state| settings::get_settings_from_db(&state.db).ok())
-        .map(|s| (s.float_bar_enabled, s.float_bar_pinned, s.float_bar_position))
+        .map(|s| {
+            (
+                s.float_bar_enabled,
+                s.float_bar_pinned,
+                s.float_bar_position,
+            )
+        })
         .unwrap_or((true, false, "top_center".to_string()));
 
     // 默认开机及启动时悬浮条就生效并精确定位大小
@@ -195,11 +242,13 @@ pub async fn set_float_bar_expanded(
     let _ = window.set_always_on_top(true);
 
     // 持久化保存当前中心点 X 坐标
-    let center_x_opt = *FLOAT_BAR_CENTER_X.lock().unwrap();
+    let center_x_opt = PLACEMENT.lock().unwrap().anchor;
     if let (Some(center_x), Some(state)) = (center_x_opt, app.try_state::<AppState>()) {
         let db = state.db.clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            let _ = db.set_setting("float_bar_center_x", &center_x.to_string());
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(error) = db.set_setting("float_bar_center_x", &center_x.to_string()) {
+                log::warn!("保存悬浮条位置失败: {error}");
+            }
         });
     }
 
@@ -213,21 +262,22 @@ pub async fn toggle_float_bar(app: AppHandle, enabled: Option<bool>) -> Result<b
         return Err("float_bar window not found".to_string());
     };
 
-    let (current_settings, db) = app
-        .try_state::<AppState>()
-        .map(|state| (settings::get_settings_from_db(&state.db).ok(), state.db.clone()))
-        .unwrap_or((None, crate::database::Database::init().map(std::sync::Arc::new).unwrap()));
-
-    let mut current_settings = current_settings.unwrap_or_default();
+    let db = &app.state::<AppState>().db;
+    let mut current_settings = settings::get_settings_from_db(db).map_err(|e| e.to_string())?;
     let new_enabled = enabled.unwrap_or(!current_settings.float_bar_enabled);
     current_settings.float_bar_enabled = new_enabled;
 
-    if let Err(e) = settings::save_settings_to_db(&db, &current_settings) {
+    if let Err(e) = settings::save_settings_to_db(db, &current_settings) {
         log::warn!("保存悬浮条状态失败: {e}");
     }
 
     if new_enabled {
-        align_float_bar_to_screen(&window, &current_settings.float_bar_position, current_settings.float_bar_pinned, None);
+        align_float_bar_to_screen(
+            &window,
+            &current_settings.float_bar_position,
+            current_settings.float_bar_pinned,
+            None,
+        );
         let _ = window.show();
         let _ = window.set_shadow(false);
         let _ = window.set_always_on_top(true);
@@ -247,10 +297,7 @@ pub async fn reposition_float_bar(app: AppHandle, position: Option<String>) -> R
         return Err("float_bar window not found".to_string());
     };
 
-    {
-        let mut saved = FLOAT_BAR_CENTER_X.lock().unwrap();
-        *saved = None;
-    }
+    *PLACEMENT.lock().unwrap() = BarPlacement::default();
 
     let pinned = app
         .try_state::<AppState>()
@@ -268,4 +315,54 @@ pub async fn reposition_float_bar(app: AppHandle, position: Option<String>) -> R
 pub async fn open_main_window_from_float(app: AppHandle) -> Result<(), String> {
     crate::tray::show_main_window(&app);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_layout_ignores_the_os_window_position() {
+        let mut bar = BarPlacement::default();
+        assert_eq!(
+            bar.align("top_center", 0.0, 2560.0, 720.0, Some((0.0, 92.0))),
+            920.0
+        );
+        assert_eq!(bar.anchor, Some(1280.0));
+        assert_eq!(
+            bar.align("top_center", 0.0, 2560.0, 92.0, Some((920.0, 720.0))),
+            1234.0
+        );
+    }
+
+    #[test]
+    fn expanding_at_the_edge_does_not_move_the_grip() {
+        let mut bar = BarPlacement {
+            anchor: Some(-90.0),
+            last_left: None,
+        };
+        assert_eq!(
+            bar.align("top_center", -2560.0, 2560.0, 720.0, Some((0.0, 92.0))),
+            -720.0
+        );
+        assert_eq!(
+            bar.align("top_center", -2560.0, 2560.0, 92.0, Some((-720.0, 720.0))),
+            -136.0
+        );
+        assert_eq!(bar.anchor, Some(-90.0));
+    }
+
+    #[test]
+    fn drag_changes_the_anchor_and_a_disconnected_monitor_falls_back_to_center() {
+        let mut bar = BarPlacement {
+            anchor: Some(-800.0),
+            last_left: None,
+        };
+        assert_eq!(bar.align("top_center", 0.0, 1920.0, 92.0, None), 914.0);
+        assert_eq!(
+            bar.align("top_center", 0.0, 1920.0, 720.0, Some((1000.0, 92.0))),
+            686.0
+        );
+        assert_eq!(bar.anchor, Some(1046.0));
+    }
 }

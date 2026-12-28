@@ -290,8 +290,10 @@ export default function App() {
               return autoSaveSettings({ floatBarEnabled: next });
             }}
             floatBarAutoHide={settings?.floatBarAutoHide ?? true}
-            onFloatBarAutoHideChange={(next) => {
-              return autoSaveSettings({ floatBarAutoHide: next });
+            onFloatBarAutoHideChange={async (next) => {
+              const saved = await autoSaveSettings({ floatBarAutoHide: next });
+              if (saved) void emitTo("float_bar", "float-bar-settings-changed");
+              return saved;
             }}
             usageDisplay={settings?.usageDisplay}
             onUsageDisplayChange={(usageDisplay) => {

@@ -69,7 +69,7 @@ impl CostCalculator {
         )
     }
 
-    fn calculate_with_cache_semantics(
+    pub(crate) fn calculate_with_cache_semantics(
         usage: &TokenUsage,
         pricing: &ModelPricing,
         cost_multiplier: Decimal,
@@ -208,36 +208,16 @@ mod tests {
     fn test_claude_1h_cache_writes_billed_at_1h_rate() {
         // Claude Opus 4.8：5m 缓存写入 $6.25/M，1h 缓存写入 $10/M（输入价的 2 倍）
         let pricing = ModelPricing::from_strings("5", "25", "0.50", "6.25").unwrap();
-        let usage = serde_json::json!({
-            "input_tokens": 2,
-            "output_tokens": 1,
-            "cache_read_input_tokens": 0,
-            "cache_creation_input_tokens": 1000,
-            "cache_creation": {
-                "ephemeral_5m_input_tokens": 400,
-                "ephemeral_1h_input_tokens": 600
-            }
-        });
-        let response = serde_json::json!({ "model": "claude-opus-4-8", "usage": usage });
-        let events = [
-            serde_json::json!({
-                "type": "message_start",
-                "message": { "model": "claude-opus-4-8", "usage": usage }
-            }),
-            serde_json::json!({ "type": "message_delta", "usage": { "output_tokens": 5 } }),
-        ];
-
-        for parsed in [
-            TokenUsage::from_claude_response(&response),
-            TokenUsage::from_claude_stream_events(&events),
-        ] {
-            let cost = CostCalculator::calculate(&parsed.unwrap(), &pricing, Decimal::ONE);
-            // 400 × 6.25 / 1M + 600 × 10 / 1M = 0.0085
-            assert_eq!(
-                cost.cache_creation_cost,
-                Decimal::from_str("0.0085").unwrap()
-            );
-        }
+        let usage = TokenUsage {
+            cache_creation_tokens: 1000,
+            cache_creation_1h_tokens: 600,
+            ..Default::default()
+        };
+        let cost = CostCalculator::calculate(&usage, &pricing, Decimal::ONE);
+        assert_eq!(
+            cost.cache_creation_cost,
+            Decimal::from_str("0.0085").unwrap()
+        );
     }
 
     #[test]

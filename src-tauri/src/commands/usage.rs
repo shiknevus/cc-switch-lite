@@ -36,18 +36,6 @@ pub async fn get_usage_summary(
     .await
 }
 
-#[tauri::command]
-pub async fn get_session_usage_summary(
-    state: State<'_, AppState>,
-    app_type: String,
-    session_id: String,
-) -> Result<UsageSummary, AppError> {
-    run_db_query(&state, move |db| {
-        db.get_session_usage_summary(&app_type, &session_id)
-    })
-    .await
-}
-
 fn clamp_timestamp(ts: Option<i64>) -> Option<i64> {
     ts.map(|t| t.clamp(0, 4_102_444_800)) // 限制在 1970 至 2100 年范围内
 }
@@ -314,18 +302,6 @@ pub async fn record_models_dev_sync_result(
 }
 
 #[tauri::command]
-pub async fn check_provider_limits(
-    state: State<'_, AppState>,
-    provider_id: String,
-    app_type: String,
-) -> Result<crate::services::usage_stats::ProviderLimitStatus, AppError> {
-    let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || db.check_provider_limits(&provider_id, &app_type))
-        .await
-        .map_err(|error| AppError::Message(format!("查询供应商限额任务失败: {error}")))?
-}
-
-#[tauri::command]
 pub async fn delete_model_pricing(
     state: State<'_, AppState>,
     model_id: String,
@@ -416,56 +392,28 @@ pub async fn rebuild_codex_usage(
 }
 
 #[tauri::command]
-pub async fn rebuild_gemini_usage(
-    state: State<'_, AppState>,
-) -> Result<crate::services::session_usage::SessionSyncResult, AppError> {
-    let db = state.db.clone();
-    let _guard = crate::services::session_usage::session_sync_mutex()
-        .lock()
-        .await;
-    tauri::async_runtime::spawn_blocking(move || {
-        let backup = db.backup_database_file()?;
-        db.reset_gemini_usage()?;
-        let result = crate::services::session_usage_gemini::sync_gemini_usage(&db);
-        finish_rebuild(restore_rebuild_on_error(&db, backup, result))
-    })
-    .await
-    .map_err(|error| AppError::Message(format!("Antigravity (agy) 用量重建任务失败: {error}")))?
-}
-
-#[tauri::command]
 pub async fn rebuild_agy_usage(
     state: State<'_, AppState>,
 ) -> Result<crate::services::session_usage::SessionSyncResult, AppError> {
-    rebuild_gemini_usage(state).await
-}
-
-#[tauri::command]
-pub async fn rebuild_dsh_usage(
-    state: State<'_, AppState>,
-) -> Result<crate::services::session_usage::SessionSyncResult, AppError> {
     let db = state.db.clone();
     let _guard = crate::services::session_usage::session_sync_mutex()
         .lock()
         .await;
     tauri::async_runtime::spawn_blocking(move || {
         let backup = db.backup_database_file()?;
-        db.reset_dsh_usage()?;
-        let result = crate::services::session_usage_dsh::sync_dsh_usage(&db);
+        let result = (|| {
+            {
+                let mut conn = crate::database::lock_conn!(db.conn);
+                let tx = conn.transaction()?;
+                tx.execute_batch("DELETE FROM proxy_request_logs WHERE data_source = 'agy_session';
+                    DELETE FROM usage_daily_rollups WHERE app_type='agy' AND provider_id='_agy_session';
+                    DELETE FROM session_usage_dedup WHERE data_source='agy_session';
+                    DELETE FROM session_log_sync WHERE file_path GLOB 'agy:*';")?;
+                tx.commit()?;
+            }
+            let cursors = crate::services::session_usage::load_sync_cursors(&db)?;
+            crate::services::session_usage_agy::sync_agy_usage_with_cursors(&db, &cursors)
+        })();
         finish_rebuild(restore_rebuild_on_error(&db, backup, result))
-    })
-    .await
-    .map_err(|error| AppError::Message(format!("Dsh 用量重建任务失败: {error}")))?
-}
-
-#[tauri::command]
-pub async fn get_usage_data_sources(
-    state: State<'_, AppState>,
-) -> Result<Vec<crate::services::session_usage::DataSourceSummary>, AppError> {
-    let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::services::session_usage::get_data_source_breakdown(&db)
-    })
-    .await
-    .map_err(|error| AppError::Message(format!("读取数据来源任务失败: {error}")))?
+    }).await.map_err(|error| AppError::Message(format!("Antigravity 用量重建任务失败: {error}")))?
 }

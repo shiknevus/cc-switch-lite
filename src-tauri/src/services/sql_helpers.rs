@@ -19,8 +19,8 @@
 /// 单一语义集（SSOT）：写入侧（proxy logger/calculator）、回填侧
 /// （usage_stats 成本重算）与展示侧（本文件的 SQL 归一）都必须引用这里，
 /// 防止同一语义散落多处后新增 app 时漏改（grokbuild 曾在回填侧漏掉）。
-/// 前端 `src/types/usage.ts` 的同名常量是跨语言的对应物，改动须同步。
-pub(crate) const CACHE_INCLUSIVE_APP_TYPES: &[&str] = &["codex", "gemini", "grokbuild", "dsh"];
+/// agy 的代理行同 Gemini / OpenAI 的口径（含缓存）；它的会话导入行逐行标成 fresh，不受影响。
+pub(crate) const CACHE_INCLUSIVE_APP_TYPES: &[&str] = &["codex", "gemini", "grokbuild", "agy"];
 
 /// `app_type` 的存储 `input_tokens` 是否已包含 cache read/write。
 pub(crate) fn is_cache_inclusive_app(app_type: &str) -> bool {
@@ -34,7 +34,7 @@ pub(crate) const INPUT_TOKEN_SEMANTICS_FRESH: i64 = 2;
 /// Build an SQL expression that returns the cache-normalized `input_tokens`
 /// for a single row in `proxy_request_logs` or `usage_daily_rollups`.
 ///
-/// Legacy rows subtract cache reads only. New total-inclusive rows subtract
+/// Legacy rows (including DSH before Lite 1.4) subtract cache reads only. New total-inclusive rows subtract
 /// both cache reads and writes. Rollups normalized to fresh input are returned
 /// unchanged.
 ///
@@ -58,7 +58,7 @@ pub fn fresh_input_sql(alias: &str) -> String {
                    AND {prefix}input_token_semantics = {INPUT_TOKEN_SEMANTICS_TOTAL} \
                    AND {prefix}input_tokens >= ({prefix}cache_read_tokens + {prefix}cache_creation_tokens) \
               THEN ({prefix}input_tokens - {prefix}cache_read_tokens - {prefix}cache_creation_tokens) \
-              WHEN {prefix}app_type IN ({app_type_list}) \
+              WHEN {prefix}app_type IN ({app_type_list}, 'dsh') \
                    AND {prefix}input_token_semantics = {INPUT_TOKEN_SEMANTICS_LEGACY} \
                    AND {prefix}input_tokens >= {prefix}cache_read_tokens \
               THEN ({prefix}input_tokens - {prefix}cache_read_tokens) \
@@ -120,7 +120,6 @@ mod tests {
         assert!(sql.contains("'codex'"));
         assert!(sql.contains("'gemini'"));
         assert!(sql.contains("'grokbuild'"));
-        assert!(sql.contains("'dsh'"));
     }
 
     #[test]

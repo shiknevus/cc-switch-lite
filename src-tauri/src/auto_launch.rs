@@ -89,7 +89,7 @@ mod platform {
         if let Ok(approved_key) = hkcu.open_subkey_with_flags(STARTUP_APPROVED_KEY, KEY_READ) {
             if let Ok(raw_val) = approved_key.get_raw_value(APP_NAME) {
                 // 第一个字节为奇数（如 0x03）表示被用户在任务管理器中显式禁用
-                if raw_val.bytes.first().map_or(false, |&b| b % 2 != 0) {
+                if raw_val.bytes.first().is_some_and(|&b| b % 2 != 0) {
                     return Ok(false);
                 }
             }

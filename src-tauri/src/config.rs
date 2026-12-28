@@ -29,10 +29,6 @@ pub fn get_home_dir() -> PathBuf {
         })
 }
 
-pub fn is_wsl_path(_path: &Path) -> bool {
-    false
-}
-
 pub fn get_app_config_dir() -> PathBuf {
     let home = get_home_dir();
     let legacy_dir = home.join(".cc-switch");
@@ -75,15 +71,7 @@ pub fn get_codex_config_dir() -> PathBuf {
 }
 
 pub fn get_gemini_dir() -> PathBuf {
-    let agy_dir = get_home_dir().join(".gemini").join("antigravity-cli");
-    if agy_dir.exists() {
-        return agy_dir;
-    }
-    let legacy_dir = get_home_dir().join(".gemini");
-    if legacy_dir.join("settings.json").exists() || legacy_dir.join(".env").exists() {
-        return legacy_dir;
-    }
-    agy_dir
+    get_home_dir().join(".gemini")
 }
 
 pub fn get_grokbuild_config_dir() -> PathBuf {
@@ -150,10 +138,6 @@ fn get_opencode_data_dir() -> PathBuf {
         .unwrap_or_else(|| get_home_dir().join(".local").join("share").join("opencode"))
 }
 
-pub fn get_pi_dir() -> PathBuf {
-    get_home_dir().join(".pi")
-}
-
 pub fn get_mcode_data_dir() -> PathBuf {
     get_home_dir().join(".minimax")
 }
@@ -180,6 +164,10 @@ pub fn atomic_write<P: AsRef<Path>>(path: P, content: &[u8]) -> Result<(), AppEr
     Ok(())
 }
 
-pub fn write_text_file<P: AsRef<Path>>(path: P, content: &str) -> Result<(), AppError> {
-    atomic_write(path, content.as_bytes())
+/// Resolve local client state without reading or changing its credentials.
+pub(crate) fn client_dir(variable: &str, default_dir: &str) -> PathBuf {
+    std::env::var_os(variable)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| get_home_dir().join(default_dir))
 }

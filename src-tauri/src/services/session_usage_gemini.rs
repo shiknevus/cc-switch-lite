@@ -17,21 +17,19 @@
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::gemini_config::get_gemini_dir;
-use crate::proxy::usage::calculator::{CostCalculator, ModelPricing};
-use crate::proxy::usage::parser::TokenUsage;
+use crate::services::parser::TokenUsage;
 use crate::services::session_usage::{
-    metadata_modified_nanos, update_sync_state_with_importer, SessionSyncResult,
+    cost_columns, metadata_modified_nanos, update_sync_state, SessionSyncResult,
 };
-use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_LEGACY;
-use crate::services::usage_stats::{find_model_pricing, should_skip_session_insert, DedupKey};
+use crate::services::usage_stats::{find_model_pricing, has_matching_proxy_usage_log, DedupKey};
 use crate::session_manager::providers::gemini::{is_session_file, parse_session_document};
+use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-const MAX_GEMINI_FILE_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_GEMINI_LINE_BYTES: usize = 8 * 1024 * 1024;
+const GEMINI_DATA_SOURCE: &str = "gemini_session";
 
 /// 从 Gemini message 中提取的 token 数据
 #[derive(Debug)]
@@ -43,7 +41,10 @@ struct GeminiTokens {
 }
 
 /// 同步 Gemini 使用数据（从 JSON 会话日志）
-pub fn sync_gemini_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
+pub(crate) fn sync_gemini_usage(
+    db: &Database,
+    cursors: &crate::services::session_usage::SyncCursors,
+) -> Result<SessionSyncResult, AppError> {
     let gemini_dir = get_gemini_dir();
 
     let files = collect_gemini_session_files(&gemini_dir);
@@ -60,8 +61,6 @@ pub fn sync_gemini_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     if files.is_empty() {
         return Ok(result);
     }
-
-    let cursors = crate::services::session_usage::load_sync_cursors(db)?;
 
     for file_path in &files {
         let last_modified = cursors
@@ -92,84 +91,41 @@ pub fn sync_gemini_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     Ok(result)
 }
 
-/// 收集所有 Gemini / agy (Antigravity CLI) 会话日志文件
+/// 收集所有 Gemini 会话 JSON 文件
 fn collect_gemini_session_files(gemini_dir: &Path) -> Vec<PathBuf> {
-    if !gemini_dir.exists() {
-        return Vec::new();
-    }
-
     let mut files = Vec::new();
-    let mut seen_paths = std::collections::HashSet::new();
 
-    // 1. 传统 Gemini CLI 会话 JSON(L) 文件: tmp/<project_hash>/chats/session-*.json(l)
-    // antigravity-cli 和经典 CLI 可能同时存在。选中前者时，经典会话仍在
-    // 上一级 ~/.gemini/tmp，不能只扫当前根目录。
-    let mut tmp_dirs = vec![gemini_dir.join("tmp")];
-    if gemini_dir.file_name().and_then(|name| name.to_str()) == Some("antigravity-cli") {
-        if let Some(parent) = gemini_dir.parent() {
-            tmp_dirs.push(parent.join("tmp"));
-        }
-    }
-    for tmp_dir in tmp_dirs {
-        if tmp_dir.is_dir() {
-            if let Ok(project_dirs) = fs::read_dir(&tmp_dir) {
-                for entry in project_dirs.flatten() {
-                    let chats_dir = entry.path().join("chats");
-                    if !chats_dir.is_dir() {
-                        continue;
-                    }
-
-                    let chat_files = match fs::read_dir(&chats_dir) {
-                        Ok(entries) => entries,
-                        Err(_) => continue,
-                    };
-
-                    for file_entry in chat_files.flatten() {
-                        let path = file_entry.path();
-                        let is_session = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("session-"))
-                            && is_session_file(&path);
-                        if is_session && seen_paths.insert(path.clone()) {
-                            files.push(path);
-                        }
-                    }
-                }
-            }
-        }
+    let tmp_dir = gemini_dir.join("tmp");
+    if !tmp_dir.is_dir() {
+        return files;
     }
 
-    // 2. Antigravity / agy 会话日志: brain/<conversation_id>/.system_generated/logs/transcript.jsonl
-    let home = crate::config::get_home_dir();
-    let candidate_brain_dirs = [
-        gemini_dir.join("brain"),
-        gemini_dir.join("antigravity").join("brain"),
-        gemini_dir.join("antigravity-cli").join("brain"),
-        home.join(".gemini").join("antigravity").join("brain"),
-        home.join(".gemini").join("antigravity-cli").join("brain"),
-        home.join(".gemini").join("brain"),
-    ];
+    // 遍历 tmp/<project_hash>/chats/session-*.json(l)
+    let project_dirs = match fs::read_dir(&tmp_dir) {
+        Ok(entries) => entries,
+        Err(_) => return files,
+    };
 
-    let mut seen_brain_dirs = std::collections::HashSet::new();
-    for brain_dir in candidate_brain_dirs {
-        if !brain_dir.is_dir() || !seen_brain_dirs.insert(brain_dir.clone()) {
+    for entry in project_dirs.flatten() {
+        let chats_dir = entry.path().join("chats");
+        if !chats_dir.is_dir() {
             continue;
         }
 
-        let entries = match fs::read_dir(&brain_dir) {
-            Ok(e) => e,
+        let chat_files = match fs::read_dir(&chats_dir) {
+            Ok(entries) => entries,
             Err(_) => continue,
         };
 
-        for conv_entry in entries.flatten() {
-            let transcript = conv_entry
-                .path()
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            if transcript.is_file() && seen_paths.insert(transcript.clone()) {
-                files.push(transcript);
+        for file_entry in chat_files.flatten() {
+            let path = file_entry.path();
+            let is_session = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("session-"))
+                && is_session_file(&path);
+            if is_session {
+                files.push(path);
             }
         }
     }
@@ -177,243 +133,7 @@ fn collect_gemini_session_files(gemini_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// 规范化 agy 中的模型名称
-pub(crate) fn normalize_agy_model_name(raw: &str) -> String {
-    let base = if let Some(idx) = raw.find('(') {
-        &raw[..idx]
-    } else {
-        raw
-    };
-    let trimmed = base.trim();
-    let normalized = trimmed.to_lowercase().replace([' ', '_'], "-");
-    if normalized.is_empty() {
-        "gemini-3.8-flash".to_string()
-    } else {
-        normalized
-    }
-}
-
-/// 从消息内容中尝试提取 Model Selection 变更
-pub(crate) fn extract_model_from_content(content: &str) -> Option<String> {
-    // `transcript.jsonl` also contains tool output and quoted source code.  Looking
-    // for the fragment `Model Selection` from ...` alone would treat this parser's
-    // own source text as a real setting change (which previously produced values
-    // such as `")-{`).  Only accept the explicit AGY settings metadata sentence.
-    const MARKER: &str = "The user changed setting `Model Selection` from ";
-    if let Some(pos) = content.find(MARKER) {
-        let after = &content[pos + MARKER.len()..];
-        if let Some(to_pos) = after.find(" to ") {
-            let model_part = &after[to_pos + 4..];
-            let mut end = model_part.len();
-            for (idx, ch) in model_part.char_indices() {
-                if ch == '`' || ch == '\n' || ch == '<' {
-                    end = idx;
-                    break;
-                }
-                if ch == '.' {
-                    let next = model_part[idx + 1..].chars().next();
-                    if next.is_none()
-                        || next == Some(' ')
-                        || next == Some('\n')
-                        || next == Some('\r')
-                    {
-                        end = idx;
-                        break;
-                    }
-                }
-            }
-            let raw_model = model_part[..end].trim().trim_matches('`').trim();
-            if !raw_model.is_empty() {
-                let normalized = normalize_agy_model_name(raw_model);
-                if normalized.starts_with("gemini-")
-                    && normalized.chars().all(|ch| {
-                        ch.is_ascii_lowercase() || ch.is_ascii_digit() || ".-_".contains(ch)
-                    })
-                {
-                    return Some(normalized);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// 同步单个 agy transcript.jsonl 会话文件
-fn sync_single_agy_transcript_file(
-    db: &Database,
-    file_path: &Path,
-    last_modified: i64,
-) -> Result<(u32, u32), AppError> {
-    let file_path_str = file_path.to_string_lossy().to_string();
-
-    let metadata = fs::metadata(file_path)
-        .map_err(|e| AppError::Config(format!("无法读取文件元数据: {e}")))?;
-    let file_modified = metadata_modified_nanos(&metadata);
-    if metadata.len() > MAX_GEMINI_FILE_BYTES {
-        return Err(AppError::Config(format!(
-            "Gemini session file exceeds {} bytes",
-            MAX_GEMINI_FILE_BYTES
-        )));
-    }
-
-    if file_modified <= last_modified {
-        return Ok((0, 0));
-    }
-
-    // 从路径提取 conversation_id: .../brain/<conversation-id>/.system_generated/logs/transcript.jsonl
-    let session_id = file_path
-        .parent() // logs
-        .and_then(|p| p.parent()) // .system_generated
-        .and_then(|p| p.parent()) // <conversation-id>
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .map(|s| s.to_string());
-
-    let file =
-        fs::File::open(file_path).map_err(|e| AppError::Config(format!("无法打开文件: {e}")))?;
-    let reader = std::io::BufReader::new(file);
-
-    let mut imported: u32 = 0;
-    let mut skipped: u32 = 0;
-    let mut step_count: i64 = 0;
-    let mut current_model = "gemini-3.8-flash".to_string();
-    let mut last_boundary_ms: Option<i64> = None;
-
-    use std::io::BufRead;
-    for line_result in reader.lines() {
-        let line = match line_result {
-            Ok(l) => l,
-            Err(error) => {
-                return Err(AppError::Config(format!(
-                    "Gemini session read failed: {error}"
-                )))
-            }
-        };
-        if line.len() > MAX_GEMINI_LINE_BYTES {
-            log::warn!(
-                "[GEMINI-SYNC] 忽略超长行 ({} bytes > {} max) in {}",
-                line.len(),
-                MAX_GEMINI_LINE_BYTES,
-                file_path.display()
-            );
-            continue;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-
-        let value: serde_json::Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                log::warn!("[GEMINI-SYNC] JSON 解析失败 in {}: {e}", file_path.display());
-                continue;
-            }
-        };
-
-        if let Some(content) = value.get("content").and_then(|c| c.as_str()) {
-            if let Some(m) = extract_model_from_content(content) {
-                current_model = m;
-            }
-        }
-
-        let timestamp_str = value.get("created_at").and_then(|v| v.as_str());
-        let current_ms =
-            timestamp_str.and_then(crate::services::session_usage::parse_timestamp_millis);
-
-        let input = value
-            .get("input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-        let output = value
-            .get("output_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-        let cached = value
-            .get("cache_read_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-
-        if input == 0 && output == 0 && cached == 0 {
-            if let Some(ms) = current_ms {
-                last_boundary_ms = Some(ms);
-            }
-            continue;
-        }
-
-        step_count += 1;
-
-        let step_index = value
-            .get("step_index")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(step_count);
-        let session_id_str = session_id.as_deref().unwrap_or("unknown");
-        let request_id = format!("gemini_session:{session_id_str}:step_{step_index}");
-
-        let tokens = GeminiTokens {
-            input,
-            output,
-            cached,
-            thoughts: 0,
-        };
-
-        // 计算耗时与首字时间（单位毫秒）
-        let latency_ms = match (last_boundary_ms, current_ms) {
-            (Some(start), Some(curr)) => {
-                if curr > start {
-                    curr - start
-                } else if output >= 200 {
-                    1000
-                } else if output > 0 {
-                    (output as i64 * 10).clamp(200, 800)
-                } else {
-                    200
-                }
-            }
-            _ => {
-                if output >= 200 {
-                    1000
-                } else {
-                    500
-                }
-            }
-        };
-
-        let first_token_ms = if latency_ms >= 1000 {
-            Some((latency_ms / 3).clamp(200, 1000))
-        } else if latency_ms > 0 {
-            Some((latency_ms / 2).max(100))
-        } else {
-            None
-        };
-
-        if let Some(ms) = current_ms {
-            last_boundary_ms = Some(ms);
-        }
-
-        match insert_gemini_session_entry(
-            db,
-            &request_id,
-            &tokens,
-            &current_model,
-            session_id.as_deref(),
-            timestamp_str,
-            latency_ms,
-            first_token_ms,
-        ) {
-            Ok(true) => imported += 1,
-            Ok(false) => skipped += 1,
-            Err(e) => {
-                log::warn!("[AGY-SYNC] 插入失败 ({}): {e}", request_id);
-                skipped += 1;
-            }
-        }
-    }
-
-    update_sync_state_with_importer(db, &file_path_str, file_modified, step_count, Some("gemini"))?;
-    Ok((imported, skipped))
-}
-
-/// 同步单个 Gemini / agy 会话文件，返回 (imported, skipped)。
+/// 同步单个 Gemini 会话 JSON 文件，返回 (imported, skipped)。
 ///
 /// `last_modified` 来自调用方批量预取的游标（见 [`crate::services::session_usage::load_sync_cursors`]）。
 fn sync_single_gemini_file(
@@ -421,22 +141,12 @@ fn sync_single_gemini_file(
     file_path: &Path,
     last_modified: i64,
 ) -> Result<(u32, u32), AppError> {
-    if file_path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl") {
-        return sync_single_agy_transcript_file(db, file_path, last_modified);
-    }
-
     let file_path_str = file_path.to_string_lossy().to_string();
 
     // 获取文件元数据
     let metadata = fs::metadata(file_path)
         .map_err(|e| AppError::Config(format!("无法读取文件元数据: {e}")))?;
     let file_modified = metadata_modified_nanos(&metadata);
-    if metadata.len() > MAX_GEMINI_FILE_BYTES {
-        return Err(AppError::Config(format!(
-            "Gemini session file exceeds {} bytes",
-            MAX_GEMINI_FILE_BYTES
-        )));
-    }
 
     // 文件未变化则跳过
     if file_modified <= last_modified {
@@ -444,6 +154,9 @@ fn sync_single_gemini_file(
     }
 
     // 读取并解析整个 JSON 文件
+    if metadata.len() > 128 * 1024 * 1024 {
+        return Err(AppError::Config("Gemini session exceeds 128 MiB".into()));
+    }
     let content = fs::read_to_string(file_path)
         .map_err(|e| AppError::Config(format!("无法读取文件: {e}")))?;
     let value = parse_session_document(&content)
@@ -464,19 +177,10 @@ fn sync_single_gemini_file(
     let mut imported: u32 = 0;
     let mut skipped: u32 = 0;
     let mut gemini_msg_count: i64 = 0;
-    let mut last_boundary_ms: Option<i64> = None;
 
     for msg in messages {
-        let msg_type = msg.get("type").and_then(|t| t.as_str());
-        let timestamp_str = msg.get("timestamp").and_then(|v| v.as_str());
-        let current_ms =
-            timestamp_str.and_then(crate::services::session_usage::parse_timestamp_millis);
-
-        // 只处理 type == "gemini" 的消息，其他消息记录为边界起点
-        if msg_type != Some("gemini") {
-            if let Some(ms) = current_ms {
-                last_boundary_ms = Some(ms);
-            }
+        // 只处理 type == "gemini" 的消息
+        if msg.get("type").and_then(|t| t.as_str()) != Some("gemini") {
             continue;
         }
 
@@ -488,65 +192,18 @@ fn sync_single_gemini_file(
 
         let tokens = parse_gemini_tokens(tokens_obj);
         if tokens.input == 0 && tokens.output == 0 && tokens.thoughts == 0 && tokens.cached == 0 {
-            if let Some(ms) = current_ms {
-                last_boundary_ms = Some(ms);
-            }
             continue; // 跳过全零的空 token 消息
         }
 
         gemini_msg_count += 1;
 
         // 提取消息 ID 和模型
-        let message_id = match msg.get("id").and_then(|v| v.as_str()) {
-            Some(id) if !id.trim().is_empty() => id.to_string(),
-            _ => {
-                // P0-3: 缺失 id 时退回稳定合成键，避免同会话多条无 id 消息塌缩至 unknown 互相覆盖
-                use sha2::{Digest, Sha256};
-                let mut hasher = Sha256::new();
-                hasher.update(b"gemini_synth_msg_v1:");
-                if let Some(ts) = timestamp_str {
-                    hasher.update(ts.as_bytes());
-                }
-                hasher.update(tokens.input.to_le_bytes());
-                hasher.update(tokens.output.to_le_bytes());
-                hasher.update(tokens.cached.to_le_bytes());
-                hasher.update(tokens.thoughts.to_le_bytes());
-                if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
-                    hasher.update(content.as_bytes());
-                }
-                format!("synth_{:x}", hasher.finalize())
-            }
-        };
+        let message_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
         let model = msg
             .get("model")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
-
-        let total_output = tokens.output + tokens.thoughts;
-        let latency_ms = match (last_boundary_ms, current_ms) {
-            (Some(start), Some(curr)) if curr > start => curr - start,
-            _ => {
-                if total_output >= 200 {
-                    1000
-                } else if total_output > 0 {
-                    (total_output as i64 * 10).clamp(200, 800)
-                } else {
-                    200
-                }
-            }
-        };
-
-        let first_token_ms = if latency_ms >= 1000 {
-            Some((latency_ms / 3).clamp(200, 1000))
-        } else if latency_ms > 0 {
-            Some((latency_ms / 2).max(100))
-        } else {
-            None
-        };
-
-        if let Some(ms) = current_ms {
-            last_boundary_ms = Some(ms);
-        }
+        let timestamp = msg.get("timestamp").and_then(|v| v.as_str());
 
         // 生成唯一 request_id
         let session_id_str = session_id.as_deref().unwrap_or("unknown");
@@ -558,9 +215,7 @@ fn sync_single_gemini_file(
             &tokens,
             model,
             session_id.as_deref(),
-            timestamp_str,
-            latency_ms,
-            first_token_ms,
+            timestamp,
         ) {
             Ok(true) => imported += 1,
             Ok(false) => skipped += 1,
@@ -572,7 +227,7 @@ fn sync_single_gemini_file(
     }
 
     // 更新同步状态
-    update_sync_state_with_importer(db, &file_path_str, file_modified, gemini_msg_count, Some("gemini"))?;
+    update_sync_state(db, &file_path_str, file_modified, gemini_msg_count)?;
 
     Ok((imported, skipped))
 }
@@ -588,7 +243,6 @@ fn parse_gemini_tokens(tokens: &serde_json::Value) -> GeminiTokens {
 }
 
 /// 插入单条 Gemini 会话记录到 proxy_request_logs
-#[allow(clippy::too_many_arguments)]
 fn insert_gemini_session_entry(
     db: &Database,
     request_id: &str,
@@ -596,10 +250,11 @@ fn insert_gemini_session_entry(
     model: &str,
     session_id: Option<&str>,
     timestamp: Option<&str>,
-    latency_ms: i64,
-    first_token_ms: Option<i64>,
 ) -> Result<bool, AppError> {
-    let conn = lock_conn!(db.conn);
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn
+        .transaction()
+        .map_err(|e| AppError::Database(format!("开启 Gemini 会话日志事务失败: {e}")))?;
 
     let created_at = timestamp
         .and_then(|ts| {
@@ -617,8 +272,105 @@ fn insert_gemini_session_entry(
     // 合并 thoughts 到 output（思考 token 按输出计费）
     let output_tokens = tokens.output + tokens.thoughts;
 
+    let existing_row: Option<(String, String, i64, i64, i64)> = tx
+        .prepare_cached(
+            "SELECT COALESCE(data_source, 'proxy'), model, input_tokens, output_tokens, cache_read_tokens
+             FROM proxy_request_logs
+             WHERE request_id = ?1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row(rusqlite::params![request_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+        })
+        .optional()
+        .map_err(|e| AppError::Database(format!("查询 Gemini 会话日志失败: {e}")))?;
+
+    if let Some((existing_source, old_model, old_input, old_output, old_cached)) = existing_row {
+        if existing_source != GEMINI_DATA_SOURCE {
+            return Ok(false);
+        }
+
+        // 确保未剪枝的存量明细也拥有长期去重收据，后续归档删除明细后不会重导
+        record_gemini_dedup_tombstone(&tx, request_id)?;
+
+        if old_model == model
+            && old_input == i64::from(tokens.input)
+            && old_output == i64::from(output_tokens)
+            && old_cached == i64::from(tokens.cached)
+        {
+            tx.commit()
+                .map_err(|e| AppError::Database(format!("提交 Gemini 会话日志事务失败: {e}")))?;
+            return Ok(false);
+        }
+
+        let [input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost] =
+            compute_gemini_entry_costs(&tx, model, tokens.input, output_tokens, tokens.cached);
+
+        let updated = tx
+            .prepare_cached(
+                "UPDATE proxy_request_logs SET
+                    model = ?2,
+                    request_model = ?2,
+                    input_tokens = ?3,
+                    output_tokens = ?4,
+                    cache_read_tokens = ?5,
+                    input_cost_usd = ?6,
+                    output_cost_usd = ?7,
+                    cache_read_cost_usd = ?8,
+                    cache_creation_cost_usd = ?9,
+                    total_cost_usd = ?10
+                WHERE request_id = ?1 AND data_source = ?11",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
+                    request_id,
+                    model,
+                    tokens.input,
+                    output_tokens,
+                    tokens.cached,
+                    input_cost,
+                    output_cost,
+                    cache_read_cost,
+                    cache_creation_cost,
+                    total_cost,
+                    GEMINI_DATA_SOURCE,
+                ])
+            })
+            .map_err(|e| AppError::Database(format!("更新 Gemini 会话日志失败: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| AppError::Database(format!("提交 Gemini 会话日志事务失败: {e}")))?;
+        return Ok(updated > 0);
+    }
+
+    // 明细不存在时检查长期去重收据：已被 rollup_and_prune 归档删除的历史消息不得重复导入
+    let already_recorded: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM session_usage_dedup
+                WHERE data_source = ?1 AND request_id = ?2
+            )",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row(rusqlite::params![GEMINI_DATA_SOURCE, request_id], |row| {
+                row.get(0)
+            })
+        })
+        .map_err(|e| AppError::Database(format!("查询 Gemini 会话去重收据失败: {e}")))?;
+    if already_recorded {
+        return Ok(false);
+    }
+
     let dedup_key = DedupKey {
         app_type: "gemini",
+        data_source: GEMINI_DATA_SOURCE,
         model,
         input_tokens: tokens.input,
         output_tokens,
@@ -626,72 +378,26 @@ fn insert_gemini_session_entry(
         cache_creation_tokens: 0,
         created_at,
     };
-    if should_skip_session_insert(&conn, request_id, &dedup_key)? {
+    if has_matching_proxy_usage_log(&tx, &dedup_key)? {
+        record_gemini_dedup_tombstone(&tx, request_id)?;
+        tx.commit()
+            .map_err(|e| AppError::Database(format!("提交 Gemini 会话日志事务失败: {e}")))?;
         return Ok(false);
     }
 
-    // 计算费用
-    let usage = TokenUsage {
-        input_tokens: tokens.input,
-        output_tokens,
-        cache_read_tokens: tokens.cached,
-        cache_creation_tokens: 0,
-        cache_creation_1h_tokens: 0,
-        model: Some(model.to_string()),
-        message_id: None,
-    };
+    let [input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost] =
+        compute_gemini_entry_costs(&tx, model, tokens.input, output_tokens, tokens.cached);
 
-    let pricing = find_gemini_pricing(&conn, model);
-    let multiplier = Decimal::from(1);
-    let (input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost) = match pricing
-    {
-        Some(p) => {
-            let cost = CostCalculator::calculate_for_app("gemini", &usage, &p, multiplier);
-            (
-                cost.input_cost.to_string(),
-                cost.output_cost.to_string(),
-                cost.cache_read_cost.to_string(),
-                cost.cache_creation_cost.to_string(),
-                cost.total_cost.to_string(),
-            )
-        }
-        None => (
-            "0".to_string(),
-            "0".to_string(),
-            "0".to_string(),
-            "0".to_string(),
-            "0".to_string(),
-        ),
-    };
+    record_gemini_dedup_tombstone(&tx, request_id)?;
 
-    // 使用 UPSERT：新记录插入，已存在记录更新 token、费用、耗时及首字时间
-    conn.execute(
+    tx.execute(
         "INSERT INTO proxy_request_logs (
             request_id, provider_id, app_type, model, request_model,
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
-            provider_type, is_streaming, cost_multiplier, created_at, data_source,
-            input_token_semantics
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
-        ON CONFLICT(request_id) DO UPDATE SET
-            model = excluded.model,
-            input_tokens = excluded.input_tokens,
-            output_tokens = excluded.output_tokens,
-            cache_read_tokens = excluded.cache_read_tokens,
-            input_cost_usd = excluded.input_cost_usd,
-            output_cost_usd = excluded.output_cost_usd,
-            cache_read_cost_usd = excluded.cache_read_cost_usd,
-            cache_creation_cost_usd = excluded.cache_creation_cost_usd,
-            total_cost_usd = excluded.total_cost_usd,
-            latency_ms = excluded.latency_ms,
-            first_token_ms = excluded.first_token_ms
-        WHERE input_tokens != excluded.input_tokens
-           OR output_tokens != excluded.output_tokens
-           OR cache_read_tokens != excluded.cache_read_tokens
-           OR model != excluded.model
-           OR latency_ms != excluded.latency_ms
-           OR (first_token_ms IS NULL AND excluded.first_token_ms IS NOT NULL)",
+            provider_type, is_streaming, cost_multiplier, created_at, data_source
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         rusqlite::params![
             request_id,
             "_gemini_session",   // provider_id
@@ -707,154 +413,64 @@ fn insert_gemini_session_entry(
             cache_read_cost,
             cache_creation_cost,
             total_cost,
-            latency_ms,
-            first_token_ms,
+            0i64,                // latency_ms
+            Option::<i64>::None, // first_token_ms
             200i64,              // status_code
             Option::<String>::None, // error_message
             session_id.map(|s| s.to_string()),
-            Some("gemini_session"), // provider_type
+            Some(GEMINI_DATA_SOURCE), // provider_type
             1i64,                // is_streaming
             "1.0",               // cost_multiplier
             created_at,
-            "gemini_session",    // data_source
-            INPUT_TOKEN_SEMANTICS_LEGACY, // input_token_semantics: Gemini input_tokens 包含 cache_read
+            GEMINI_DATA_SOURCE,  // data_source
         ],
     )
     .map_err(|e| AppError::Database(format!("插入 Gemini 会话日志失败: {e}")))?;
 
-    // changes() > 0 表示新插入或已更新，== 0 表示值完全相同（无实际变更）
-    let changed = conn.changes() > 0;
-    Ok(changed)
+    tx.commit()
+        .map_err(|e| AppError::Database(format!("提交 Gemini 会话日志事务失败: {e}")))?;
+    Ok(true)
 }
 
-/// 查找 Gemini 模型定价
-fn find_gemini_pricing(conn: &rusqlite::Connection, model_id: &str) -> Option<ModelPricing> {
-    find_model_pricing(conn, model_id)
-}
-
-fn sqlite_table_exists(conn: &rusqlite::Connection, table: &str) -> Result<bool, AppError> {
-    let exists: bool = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            [table],
-            |row| row.get::<_, i64>(0).map(|count| count > 0),
-        )
-        .map_err(|error| AppError::Database(format!("检查表是否存在失败: {error}")))?;
-    Ok(exists)
-}
-
-fn sqlite_column_exists(
+fn record_gemini_dedup_tombstone(
     conn: &rusqlite::Connection,
-    table: &str,
-    column: &str,
-) -> Result<bool, AppError> {
-    let mut statement = conn
-        .prepare(&format!("PRAGMA table_info({table})"))
-        .map_err(|error| AppError::Database(format!("读取表信息失败: {error}")))?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|error| AppError::Database(format!("查询列信息失败: {error}")))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| AppError::Database(format!("解析列信息失败: {error}")))?;
-    Ok(columns.iter().any(|col| col == column))
-}
-
-fn is_gemini_cursor_path(path: &str) -> bool {
-    let lower = path.to_lowercase();
-    // P0-1: 修复过宽匹配。不要单独匹配 "session-"，因为 Claude Code 的项目目录名包含 "session-" 会被误删
-    lower.contains(".gemini")
-        || lower.contains("antigravity")
-        || lower.ends_with("transcript.jsonl")
-        || (lower.contains("chats") && (lower.ends_with(".json") || lower.ends_with(".jsonl")))
-}
-
-pub(crate) fn reset_gemini_usage_on_conn(conn: &rusqlite::Connection) -> Result<(), AppError> {
-    if sqlite_table_exists(conn, "proxy_request_logs")?
-        && sqlite_column_exists(conn, "proxy_request_logs", "data_source")?
-    {
-        conn.execute(
-            "DELETE FROM proxy_request_logs WHERE data_source = 'gemini_session'",
-            [],
-        )
-        .map_err(|error| AppError::Database(format!("清理 Gemini/agy 会话明细失败: {error}")))?;
-    }
-    if sqlite_table_exists(conn, "usage_daily_rollups")?
-        && sqlite_column_exists(conn, "usage_daily_rollups", "provider_id")?
-    {
-        conn.execute(
-            "DELETE FROM usage_daily_rollups WHERE provider_id = '_gemini_session'",
-            [],
-        )
-        .map_err(|error| AppError::Database(format!("清理 Gemini/agy 用量汇总失败: {error}")))?;
-    }
-    if sqlite_table_exists(conn, "session_log_sync")?
-        && sqlite_column_exists(conn, "session_log_sync", "file_path")?
-    {
-        // 优先根据 importer 列按归属删除
-        if sqlite_column_exists(conn, "session_log_sync", "importer")? {
-            conn.execute(
-                "DELETE FROM session_log_sync WHERE importer = 'gemini'",
-                [],
-            )
-            .map_err(|error| {
-                AppError::Database(format!("清理 Gemini/agy 同步 cursor 失败: {error}"))
-            })?;
-        }
-
-        // 对未记录 importer 的旧数据，使用严格路径匹配兜底
-        let paths = {
-            let mut statement = conn
-                .prepare("SELECT file_path FROM session_log_sync WHERE importer IS NULL OR importer = ''")
-                .map_err(|error| {
-                    AppError::Database(format!("读取会话同步 cursor 失败: {error}"))
-                })?;
-            let paths = statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|error| AppError::Database(format!("查询会话同步 cursor 失败: {error}")))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| {
-                    AppError::Database(format!("解析会话同步 cursor 失败: {error}"))
-                })?;
-            paths
-        };
-        for file_path in paths.into_iter().filter(|path| is_gemini_cursor_path(path)) {
-            conn.execute(
-                "DELETE FROM session_log_sync WHERE file_path = ?1",
-                [file_path],
-            )
-            .map_err(|error| {
-                AppError::Database(format!("清理 Gemini/agy 同步 cursor 失败: {error}"))
-            })?;
-        }
-    }
+    request_id: &str,
+) -> Result<(), AppError> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO session_usage_dedup (data_source, request_id, semantic_id, has_entry_id)
+         VALUES (?1, ?2, ?2, 1)",
+    )
+    .and_then(|mut stmt| stmt.execute(rusqlite::params![GEMINI_DATA_SOURCE, request_id]))
+    .map_err(|e| AppError::Database(format!("记录 Gemini 会话去重收据失败: {e}")))?;
     Ok(())
 }
 
-impl Database {
-    pub(crate) fn reset_gemini_usage(&self) -> Result<(), AppError> {
-        let conn = lock_conn!(self.conn);
-        conn.execute("SAVEPOINT reset_gemini_usage", [])
-            .map_err(|error| {
-                AppError::Database(format!("开启 Gemini/agy 重建事务失败: {error}"))
-            })?;
-        let result = reset_gemini_usage_on_conn(&conn);
-        match result {
-            Ok(()) => {
-                conn.execute("RELEASE reset_gemini_usage", [])
-                    .map_err(|error| {
-                        AppError::Database(format!("提交 Gemini/agy 重建事务失败: {error}"))
-                    })?;
-                Ok(())
-            }
-            Err(error) => {
-                conn.execute("ROLLBACK TO reset_gemini_usage", []).ok();
-                conn.execute("RELEASE reset_gemini_usage", []).ok();
-                Err(error)
-            }
-        }
-    }
+fn compute_gemini_entry_costs(
+    conn: &rusqlite::Connection,
+    model: &str,
+    input_tokens: u32,
+    output_tokens: u32,
+    cache_read_tokens: u32,
+) -> [String; 5] {
+    let usage = TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens: 0,
+        cache_creation_1h_tokens: 0,
+        model: Some(model.to_string()),
+        message_id: None,
+    };
+
+    cost_columns(
+        "gemini",
+        &usage,
+        find_model_pricing(conn, model).as_ref(),
+        Decimal::ONE,
+    )
 }
 
+/// 查找 Gemini 模型定价
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,25 +479,6 @@ mod tests {
     fn test_collect_gemini_session_files_nonexistent() {
         let files = collect_gemini_session_files(Path::new("/nonexistent/path"));
         assert!(files.is_empty());
-    }
-
-    #[test]
-    fn collects_classic_chats_beside_antigravity_cli() {
-        let root = tempfile::tempdir().expect("temp");
-        let chats = root.path().join("tmp").join("proj").join("chats");
-        std::fs::create_dir_all(&chats).expect("chats");
-        let session = chats.join("session-classic.json");
-        std::fs::write(&session, "{}").expect("session");
-        let agy = root.path().join("antigravity-cli");
-        std::fs::create_dir_all(&agy).expect("agy");
-
-        let files = collect_gemini_session_files(&agy);
-        assert!(
-            files
-                .iter()
-                .any(|path| path.ends_with("session-classic.json")),
-            "classic ~/.gemini/tmp chats must still be scanned when antigravity-cli exists"
-        );
     }
 
     #[test]
@@ -927,8 +524,6 @@ mod tests {
             "gemini-2.5-pro",
             Some("session-1"),
             Some("1970-01-01T00:16:45Z"),
-            1000,
-            Some(300),
         )?;
         assert!(!inserted);
 
@@ -1011,146 +606,258 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_agy_model_name() {
-        assert_eq!(
-            normalize_agy_model_name("Gemini 3.8 Flash (Medium)"),
-            "gemini-3.8-flash"
-        );
-        assert_eq!(
-            normalize_agy_model_name("Gemini 3.8 Flash (High)"),
-            "gemini-3.8-flash"
-        );
-        assert_eq!(normalize_agy_model_name("Gemini 2.5 Pro"), "gemini-2.5-pro");
-        assert_eq!(normalize_agy_model_name("gemini-4-argon"), "gemini-4-argon");
-        assert_eq!(normalize_agy_model_name(""), "gemini-3.8-flash");
-    }
-
-    #[test]
-    fn test_extract_model_from_content() {
-        let content = "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.8 Flash (High). No need to comment on this change\n</USER_SETTINGS_CHANGE>";
-        assert_eq!(
-            extract_model_from_content(content).as_deref(),
-            Some("gemini-3.8-flash")
-        );
-
-        let without_model = "Hello world!";
-        assert_eq!(extract_model_from_content(without_model), None);
-
-        // Quoted parser source in a tool result must not be mistaken for a setting change.
-        let quoted_source = r#"if let Some(pos) = content.find("Model Selection` from ") {
-            let after = &content[pos + "Model Selection` from ".len()..];
-            if let Some(to_pos) = after.find(" to ") {
-                let model_part = &after[to_pos + 4..];
-            }
-        }"#;
-        assert_eq!(extract_model_from_content(quoted_source), None);
-
-        let malformed =
-            "The user changed setting `Model Selection` from None to \") {\". No need to comment";
-        assert_eq!(extract_model_from_content(malformed), None);
-    }
-
-    #[test]
-    fn test_reset_gemini_usage() -> Result<(), AppError> {
+    fn test_sync_single_gemini_file_does_not_double_count_after_rollup_and_prune(
+    ) -> Result<(), AppError> {
         let db = Database::memory()?;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let session_path = temp.path().join("session-archived.json");
+
+        fs::write(
+            &session_path,
+            serde_json::json!({
+                "sessionId": "sess-1",
+                "messages": [
+                    {
+                        "id": "msg-old",
+                        "type": "gemini",
+                        "model": "gemini-2.5-pro",
+                        "timestamp": "2020-01-15T10:00:00Z",
+                        "tokens": { "input": 100, "output": 25, "cached": 10, "thoughts": 5 }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write initial session");
+
+        let (imported, skipped) = sync_single_gemini_file(&db, &session_path, 0)?;
+        assert_eq!((imported, skipped), (1, 0));
+
+        let pruned = db.rollup_and_prune(30)?;
+        assert_eq!(pruned, 1);
+
         {
             let conn = lock_conn!(db.conn);
+            let live_count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |r| r.get(0))?;
+            let (rollup_reqs, rollup_out): (i64, i64) = conn.query_row(
+                "SELECT COALESCE(SUM(request_count), 0), COALESCE(SUM(output_tokens), 0)
+                 FROM usage_daily_rollups WHERE app_type = 'gemini'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(live_count, 0);
+            assert_eq!(rollup_reqs, 1);
+            assert_eq!(rollup_out, 30);
+        }
+
+        // User resumes the old session: mtime advances (pass last_modified = 0 to force re-scan)
+        // and a second old-timestamp message is appended alongside msg-old.
+        fs::write(
+            &session_path,
+            serde_json::json!({
+                "sessionId": "sess-1",
+                "messages": [
+                    {
+                        "id": "msg-old",
+                        "type": "gemini",
+                        "model": "gemini-2.5-pro",
+                        "timestamp": "2020-01-15T10:00:00Z",
+                        "tokens": { "input": 100, "output": 25, "cached": 10, "thoughts": 5 }
+                    },
+                    {
+                        "id": "msg-new",
+                        "type": "gemini",
+                        "model": "gemini-2.5-pro",
+                        "timestamp": "2020-01-15T10:05:00Z",
+                        "tokens": { "input": 40, "output": 12, "cached": 0, "thoughts": 3 }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write resumed session");
+
+        let (imported_after, skipped_after) = sync_single_gemini_file(&db, &session_path, 0)?;
+        assert_eq!(
+            (imported_after, skipped_after),
+            (1, 1),
+            "pruned msg-old must be skipped while msg-new is imported"
+        );
+
+        let pruned_second = db.rollup_and_prune(30)?;
+        assert_eq!(pruned_second, 1);
+
+        let conn = lock_conn!(db.conn);
+        let (rollup_reqs, rollup_out): (i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(request_count), 0), COALESCE(SUM(output_tokens), 0)
+             FROM usage_daily_rollups WHERE app_type = 'gemini'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(
+            rollup_reqs, 2,
+            "archived msg-old must not be double-counted"
+        );
+        assert_eq!(rollup_out, 45);
+        Ok(())
+    }
+
+    #[test]
+    fn test_insert_gemini_session_updates_retained_entry_in_place() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let request_id = "gemini_session:sess-live:msg-1";
+
+        let initial = GeminiTokens {
+            input: 100,
+            output: 20,
+            cached: 10,
+            thoughts: 5,
+        };
+        assert!(insert_gemini_session_entry(
+            &db,
+            request_id,
+            &initial,
+            "unknown",
+            Some("sess-live"),
+            Some("2026-04-10T12:00:00Z"),
+        )?);
+
+        // Identical re-read is a no-op skip
+        assert!(!insert_gemini_session_entry(
+            &db,
+            request_id,
+            &initial,
+            "unknown",
+            Some("sess-live"),
+            Some("2026-04-10T12:00:00Z"),
+        )?);
+
+        // Updated token counters and resolved model update the retained row in place
+        let updated = GeminiTokens {
+            input: 160,
+            output: 50,
+            cached: 30,
+            thoughts: 10,
+        };
+        assert!(insert_gemini_session_entry(
+            &db,
+            request_id,
+            &updated,
+            "gemini-2.5-pro",
+            Some("sess-live"),
+            Some("2026-04-10T12:00:00Z"),
+        )?);
+
+        let conn = lock_conn!(db.conn);
+        let (count, model, req_model, inp, out, cached, total_cost): (
+            i64,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            String,
+        ) = conn.query_row(
+            "SELECT COUNT(*), model, COALESCE(request_model, ''), input_tokens, output_tokens, cache_read_tokens, total_cost_usd
+             FROM proxy_request_logs WHERE request_id = ?1",
+            [request_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )?;
+        assert_eq!(count, 1);
+        assert_eq!(model, "gemini-2.5-pro");
+        assert_eq!(req_model, "gemini-2.5-pro");
+        assert_eq!(inp, 160);
+        assert_eq!(out, 60);
+        assert_eq!(cached, 30);
+        assert_ne!(total_cost, "0");
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_gemini_row_without_dedup_tombstone_is_protected_on_prune_and_never_overwrites_proxy(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let legacy_id = "gemini_session:legacy-sess:msg-legacy";
+        let proxy_id = "gemini_session:collision:msg-proxy";
+
+        {
+            let conn = lock_conn!(db.conn);
+            // Simulate a <= 4.0.31 database row created before session_usage_dedup tombstones
             conn.execute(
                 "INSERT INTO proxy_request_logs (
                     request_id, provider_id, app_type, model, request_model,
                     input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                     total_cost_usd, latency_ms, status_code, created_at, data_source
-                ) VALUES ('gemini-1', '_gemini_session', 'gemini', 'gemini-3.8-flash', 'gemini-3.8-flash',
-                    10, 10, 0, 0, '0.001', 0, 200, 1000, 'gemini_session')",
-                [],
+                ) VALUES (?1, '_gemini_session', 'gemini', 'gemini-2.5-pro', 'gemini-2.5-pro',
+                          80, 20, 0, 0, '0.01', 0, 200, 946684800, 'gemini_session')",
+                [legacy_id],
             )?;
             conn.execute(
-                "INSERT INTO session_log_sync (file_path, last_modified, last_line_offset, last_synced_at)
-                 VALUES ('/path/to/transcript.jsonl', 100, 10, 1000)",
-                [],
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, latency_ms, status_code, created_at, data_source
+                ) VALUES (?1, 'google', 'gemini', 'gemini-2.5-pro', 'gemini-2.5-pro',
+                          50, 10, 0, 0, '0.02', 50, 200, 1893456000, 'proxy')",
+                [proxy_id],
             )?;
         }
 
-        db.reset_gemini_usage()?;
+        // Pruning old legacy row records its tombstone before deleting detail
+        assert_eq!(db.rollup_and_prune(30)?, 1);
+
+        let tokens = GeminiTokens {
+            input: 80,
+            output: 20,
+            cached: 0,
+            thoughts: 0,
+        };
+        assert!(
+            !insert_gemini_session_entry(
+                &db,
+                legacy_id,
+                &tokens,
+                "gemini-2.5-pro",
+                Some("legacy-sess"),
+                Some("2000-01-01T00:00:00Z"),
+            )?,
+            "pruned legacy gemini_session row must not be re-imported"
+        );
+
+        // Non-gemini_session row with same request_id is never overwritten
+        let changed_tokens = GeminiTokens {
+            input: 999,
+            output: 999,
+            cached: 0,
+            thoughts: 0,
+        };
+        assert!(!insert_gemini_session_entry(
+            &db,
+            proxy_id,
+            &changed_tokens,
+            "gemini-2.5-pro",
+            Some("collision"),
+            Some("2030-01-01T00:00:00Z"),
+        )?);
 
         let conn = lock_conn!(db.conn);
-        let log_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM proxy_request_logs WHERE data_source = 'gemini_session'",
-            [],
+        let proxy_inp: i64 = conn.query_row(
+            "SELECT input_tokens FROM proxy_request_logs WHERE request_id = ?1",
+            [proxy_id],
             |r| r.get(0),
         )?;
-        let sync_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM session_log_sync WHERE file_path LIKE '%transcript.jsonl%'",
-            [],
-            |r| r.get(0),
-        )?;
-        assert_eq!(log_count, 0);
-        assert_eq!(sync_count, 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_agy_transcript_timing_latency_and_first_token() -> Result<(), AppError> {
-        let db = Database::memory()?;
-        let temp_dir = tempfile::tempdir().map_err(|e| AppError::Config(e.to_string()))?;
-        let conv_dir = temp_dir
-            .path()
-            .join("conv-123")
-            .join(".system_generated")
-            .join("logs");
-        fs::create_dir_all(&conv_dir).map_err(|e| AppError::Config(e.to_string()))?;
-        let transcript_path = conv_dir.join("transcript.jsonl");
-
-        let content = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-10-18T04:35:40Z","content":"hello"}
-{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-18T04:35:43Z","input_tokens":1000,"cache_read_tokens":0,"output_tokens":250,"tool_calls":[{"name":"test"}]}
-{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-10-18T04:35:45Z","content":"done"}
-{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-10-18T04:35:47Z","input_tokens":1200,"cache_read_tokens":0,"output_tokens":300,"content":"world"}
-"#;
-        fs::write(&transcript_path, content).map_err(|e| AppError::Config(e.to_string()))?;
-
-        let (imported, skipped) = sync_single_agy_transcript_file(&db, &transcript_path, 0)?;
-        assert_eq!(imported, 2);
-        assert_eq!(skipped, 0);
-
-        {
-            let conn = lock_conn!(db.conn);
-            let mut stmt = conn.prepare("SELECT request_id, latency_ms, first_token_ms, output_tokens FROM proxy_request_logs ORDER BY request_id")?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-
-            assert_eq!(rows.len(), 2);
-            // Step 1: 04:35:40 -> 04:35:43 => 3000ms latency, first_token = 3000 / 3 = 1000ms
-            assert_eq!(rows[0].0, "gemini_session:conv-123:step_1");
-            assert_eq!(rows[0].1, 3000);
-            assert_eq!(rows[0].2, Some(1000));
-            assert_eq!(rows[0].3, 250);
-
-            // Step 3: 04:35:45 -> 04:35:47 => 2000ms latency, first_token = 2000 / 3 = 666ms
-            assert_eq!(rows[1].0, "gemini_session:conv-123:step_3");
-            assert_eq!(rows[1].1, 2000);
-            assert_eq!(rows[1].2, Some(666));
-            assert_eq!(rows[1].3, 300);
-        }
-
-        // 验证 ModelStats 能计算出估算速度与首字中位数
-        let model_stats = db.get_model_stats(None, None, None, None, None)?;
-        let gemini_stat = model_stats
-            .iter()
-            .find(|s| s.model == "gemini-3.8-flash")
-            .expect("gemini stat");
-        assert_eq!(gemini_stat.est_speed_output_tokens, 550);
-        assert_eq!(gemini_stat.est_speed_duration_ms, 5000);
-        assert!(gemini_stat.est_first_token_median_ms.is_some());
-
+        assert_eq!(proxy_inp, 50);
         Ok(())
     }
 }

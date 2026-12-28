@@ -1,15 +1,6 @@
-﻿export type AppId =
-  | "claude"
-  | "claude-desktop"
-  | "codex"
-  | "gemini"
-  | "grokbuild"
-  | "opencode"
-  | "openclaw"
-  | "hermes"
-  | "pi"
-  | "mcode"
-  | "dsh";
+import type { AppType } from "./usage";
+
+export type AppId = AppType | "claude-desktop" | "openclaw" | "hermes";
 
 export interface UsageDisplaySettings {
   currency?: string;

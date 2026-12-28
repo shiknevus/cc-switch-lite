@@ -1,21 +1,22 @@
 pub mod auto_launch;
 pub mod claude_desktop_config;
 pub mod codex_config;
-pub mod codex_rollout_file;
 pub mod commands;
 pub mod config;
 pub mod database;
 pub mod error;
 pub mod float_bar;
 pub mod gemini_config;
+mod kimi_session;
 pub mod mcode_config;
 pub mod opencode_config;
 pub mod pi_config;
-pub mod proxy;
 pub mod services;
 pub mod session_manager;
 pub mod settings;
 pub mod store;
+#[cfg(test)]
+mod test_support;
 pub mod tray;
 pub mod usage_events;
 
@@ -38,12 +39,6 @@ pub fn is_silent_startup() -> bool {
     SILENT_STARTUP.load(Ordering::Relaxed)
 }
 
-/// 启动时按设置对账开机自启项。
-///
-/// 只在「系统里已经登记着自启」时才重写：重写会把启动项指向当前的可执行文件
-/// 路径并带上正确的 `--silent`，修掉升级换目录、或改了静默开关但启动项没跟上
-/// 的情况。反过来，设置里写着要自启、系统里却没有时**不**重新登记——那多半是
-/// 用户自己在任务管理器里禁用了，替他加回来只会打架。
 /// 剪枝和会话扫描共用同一把锁，避免一边写入历史行、一边把 30 天前的明细删掉。
 async fn prune_usage_logs(db: Arc<Database>) {
     let _guard = services::session_usage::session_sync_mutex().lock().await;
@@ -60,7 +55,10 @@ pub fn reconcile_auto_launch(settings: &settings::AppSettings) {
         if let Err(e) = auto_launch::enable_auto_launch(settings.silent_startup) {
             log::warn!("开机自启同步登记失败: {e}");
         } else {
-            log::info!("开机自启已自动对齐同步（silent={}）", settings.silent_startup);
+            log::info!(
+                "开机自启已自动对齐同步（silent={}）",
+                settings.silent_startup
+            );
         }
     } else {
         // 如果数据库设置未开启开机自启，但系统里存在旧的启动项，则清理掉
@@ -73,6 +71,7 @@ pub fn reconcile_auto_launch(settings: &settings::AppSettings) {
 }
 
 pub fn run() {
+    #[cfg(target_os = "windows")]
     let startup_page_handled = std::sync::atomic::AtomicBool::new(false);
     let mut builder = tauri::Builder::default()
         // 单实例必须排在其它插件之前：第二个实例要在其余 setup 跑起来之前就被拦下
@@ -80,9 +79,12 @@ pub fn run() {
             log::info!("检测到第二个实例，唤回已有窗口");
             tray::show_main_window(app);
         }))
-        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_denylist(&[float_bar::FLOAT_BAR_LABEL])
+                .build(),
+        )
         // 拦截关闭：按设置决定隐到托盘后台常驻，还是直接退出进程
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -316,7 +318,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::usage::get_usage_summary,
-            commands::usage::get_session_usage_summary,
             commands::usage::get_usage_summary_by_app,
             commands::usage::get_usage_trends,
             commands::usage::get_usage_first_date,
@@ -331,18 +332,12 @@ pub fn run() {
             commands::usage::get_models_dev_sync_config,
             commands::usage::save_models_dev_sync_config,
             commands::usage::record_models_dev_sync_result,
-            commands::usage::check_provider_limits,
             commands::usage::sync_session_usage,
             commands::usage::get_session_usage_last_sync,
             commands::usage::rebuild_codex_usage,
-            commands::usage::rebuild_gemini_usage,
             commands::usage::rebuild_agy_usage,
-            commands::usage::rebuild_dsh_usage,
-            commands::usage::get_usage_data_sources,
             commands::settings::get_settings,
             commands::settings::save_settings,
-            commands::settings::get_pricing_model_source,
-            commands::settings::set_pricing_model_source,
             commands::settings::set_auto_launch,
             commands::settings::get_auto_launch_status,
             commands::misc::is_silent_startup,

@@ -22,9 +22,7 @@
     "core:window:allow-set-always-on-top",
     "core:window:allow-set-focus",
     "core:window:allow-current-monitor",
-    "core:window:allow-primary-monitor",
-    "process:allow-exit",
-    "process:allow-restart"
+    "core:window:allow-primary-monitor"
   ]
 }
 

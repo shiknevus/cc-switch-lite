@@ -1,34 +1,46 @@
 import { Monitor, Terminal } from "lucide-react";
 import type { AppId } from "@/lib/api";
-import { ProviderIcon } from "@/components/ProviderIcon";
 import { cn } from "@/lib/utils";
 
 export const APP_DISPLAY_NAME: Record<AppId, string> = {
   claude: "Claude Code",
   "claude-desktop": "Claude Desktop",
   codex: "Codex",
-  gemini: "Antigravity CLI",
+  gemini: "Gemini CLI",
   grokbuild: "Grok Build",
   opencode: "OpenCode",
   openclaw: "OpenClaw",
   hermes: "Hermes",
   pi: "Pi",
   mcode: "MiniMax Code",
-  dsh: "DeepSeek Shell",
+  dsh: "DeepSeek Harness",
+  kimi: "Kimi Code",
+  agy: "Antigravity",
+  omp: "Oh My Pi",
+  copilot: "Copilot CLI",
+  workbuddy: "WorkBuddy",
+  codebuddy: "CodeBuddy",
+  zcode: "ZCode",
+  qoder: "Qoder CLI",
+  stepcode: "Step Code",
 };
 
-const APP_ICON_NAME: Record<AppId, string> = {
-  claude: "claude",
-  "claude-desktop": "claude",
-  codex: "openai",
-  gemini: "gemini",
-  grokbuild: "grok",
-  opencode: "opencode",
-  openclaw: "openclaw",
-  hermes: "hermes",
-  pi: "pi",
-  mcode: "minimax",
-  dsh: "deepseek",
+const APP_ICONS: Partial<Record<AppId, string>> = {
+  "claude": new URL("../../icons/extracted/claude.svg", import.meta.url).href,
+  "claude-desktop": new URL("../../icons/extracted/claude.svg", import.meta.url).href,
+  "codex": new URL("../../icons/extracted/openai.svg", import.meta.url).href,
+  "gemini": new URL("../../icons/extracted/gemini.svg", import.meta.url).href,
+  "grokbuild": new URL("../../icons/extracted/grok.svg", import.meta.url).href,
+  "opencode": new URL("../../icons/extracted/opencode-logo-light.svg", import.meta.url).href,
+  "openclaw": new URL("../../icons/extracted/claw.svg", import.meta.url).href,
+  "hermes": new URL("../../icons/extracted/hermes.png", import.meta.url).href,
+  "mcode": new URL("../../icons/extracted/minimax.svg", import.meta.url).href,
+  "dsh": new URL("../../icons/extracted/deepseek.svg", import.meta.url).href,
+  "kimi": new URL("../../icons/extracted/kimi.svg", import.meta.url).href,
+  "copilot": new URL("../../icons/extracted/githubcopilot.svg", import.meta.url).href,
+  "qoder": new URL("../../icons/extracted/qoder.svg", import.meta.url).href,
+  "zcode": new URL("../../icons/extracted/zcode.png", import.meta.url).href,
+  "stepcode": new URL("../../icons/extracted/stepfun.svg", import.meta.url).href,
 };
 
 const APP_BADGE_ICON: Partial<Record<AppId, typeof Terminal>> = {
@@ -59,12 +71,13 @@ export function AppGlyph({
       )}
       style={{ width: size + 2, height: size + 2 }}
     >
-      <ProviderIcon
-        icon={APP_ICON_NAME[app]}
-        name=""
-        size={size}
-        showFallback={false}
-      />
+      {APP_ICONS[app] ? (
+        <img alt="" src={APP_ICONS[app]} width={size} height={size} />
+      ) : (
+        <span className="font-semibold leading-none" style={{ fontSize: size * 0.8 }}>
+          {app === "pi" ? "π" : APP_DISPLAY_NAME[app]?.[0] ?? "?"}
+        </span>
+      )}
       {BadgeIcon && (
         <span
           className={cn(

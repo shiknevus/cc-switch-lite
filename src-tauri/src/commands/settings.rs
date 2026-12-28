@@ -28,7 +28,11 @@ pub async fn save_settings(
     let db = state.db.clone();
     let old_lang = tauri::async_runtime::spawn_blocking({
         let db = db.clone();
-        move || get_settings_from_db(&db).map(|s| s.language).unwrap_or_default()
+        move || {
+            get_settings_from_db(&db)
+                .map(|s| s.language)
+                .unwrap_or_default()
+        }
     })
     .await
     .unwrap_or_default();
@@ -54,39 +58,6 @@ pub async fn save_settings(
     }
 
     Ok(true)
-}
-
-#[tauri::command]
-pub async fn get_pricing_model_source(
-    state: State<'_, AppState>,
-    app_type: String,
-) -> Result<String, String> {
-    let db = state.db.clone();
-    let key = format!("pricing_model_source_{app_type}");
-    tauri::async_runtime::spawn_blocking(move || {
-        match db.get_setting(&key) {
-            Ok(Some(val)) => Ok(val),
-            Ok(None) => Ok("response".to_string()),
-            Err(e) => Err(e.to_string()),
-        }
-    })
-    .await
-    .map_err(|error| format!("读取定价模型来源任务失败: {error}"))?
-}
-
-#[tauri::command]
-pub async fn set_pricing_model_source(
-    state: State<'_, AppState>,
-    app_type: String,
-    value: String,
-) -> Result<(), String> {
-    let db = state.db.clone();
-    let key = format!("pricing_model_source_{app_type}");
-    tauri::async_runtime::spawn_blocking(move || {
-        db.set_setting(&key, &value).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|error| format!("设置定价模型来源任务失败: {error}"))?
 }
 
 /// 开关开机自启。`silent` 决定启动项里带不带 `--silent`。

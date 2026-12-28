@@ -61,6 +61,8 @@ import {
   USAGE_CHOICE_KEYS,
   readRememberedChoice,
   useRememberedChoice,
+  USAGE_METRICS,
+  LOG_PAGE_SIZES,
   writeRememberedChoice,
 } from "./rememberedChoice";
 import { fmtInt, getLocaleFromLanguage } from "./format";
@@ -309,6 +311,12 @@ export function UsageDashboard({
 
   // 请求日志显示哪些列在「设置」页签里改，这里只按设置画
   const logColumns = resolveRequestLogColumns(usageDisplay?.requestLogColumns);
+  const [metric, setMetric] = useRememberedChoice(
+    USAGE_CHOICE_KEYS.trendMetric, USAGE_METRICS, "tokens",
+  );
+  const [pageSize, setPageSize] = useRememberedChoice(
+    USAGE_CHOICE_KEYS.logPageSize, LOG_PAGE_SIZES, "20",
+  );
   const [tab, setTab] = useRememberedChoice<UsageTab>(
     USAGE_CHOICE_KEYS.tab,
     TABS,
@@ -809,10 +817,6 @@ export function UsageDashboard({
           ))}
         </DropdownMenuContent>
       </DropdownMenu>
-    ) : tab === "providers" || tab === "models" ? (
-      <span className="text-caption text-fg-3">
-        {t("usage.sortedByRequests")}
-      </span>
     ) : null;
 
   const scopedAppType = appType === "all" ? undefined : appType;
@@ -844,6 +848,9 @@ export function UsageDashboard({
             refreshIntervalMs={refreshIntervalMs}
             onOpenDetail={setDetailRequestId}
             columns={logColumns}
+            pageSize={Number(pageSize)}
+            pageSizeOptions={LOG_PAGE_SIZES.map(Number)}
+            onPageSizeChange={(size) => setPageSize(String(size) as typeof pageSize)}
           />
         )}
         {tab === "providers" && (
@@ -956,6 +963,8 @@ export function UsageDashboard({
         className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto scroll-stable px-6 pb-6 pt-1"
       >
         <UsageHero
+          metric={metric}
+          onMetricChange={setMetric}
           range={range}
           appType={scopedAppType}
           providerName={providerName}
@@ -967,6 +976,8 @@ export function UsageDashboard({
         {/* 「全部」看长期分布用热力图；24 小时到 30 天这类短范围用趋势图 */}
         {range.preset === "all" ? (
           <UsageHeatmap
+            metric={metric}
+            onApplyRange={applyRange}
             appType={appType}
             providerName={providerName}
             model={model}
@@ -975,7 +986,7 @@ export function UsageDashboard({
         ) : (
           <UsageTrendChart
             range={range}
-            rangeLabel={rangeLabel}
+            metric={metric}
             appType={appType}
             providerName={providerName}
             model={model}

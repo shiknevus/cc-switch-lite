@@ -213,15 +213,21 @@ export function formatMoneyTick(value: unknown, display: MoneyDisplay): string {
 /** 输出少于这个数的请求（工具调用这类）不算速度：0.1 秒回 15 个 token 会算出离谱的数。 */
 export const SPEED_MIN_OUTPUT_TOKENS = 100;
 
-// 生成窗口短于此值时不算速度：中转站缓冲后一次性吐出、或短回复整段落在
-// 同一个网络包里，窗口只剩几毫秒，算出来的是传输突发而不是生成速度。
-export const SPEED_MIN_GENERATION_MS = 100;
+/** 速度上限（tok/s）：超过该值属于整包突发或异常计时，不计入速度。 */
+export const SPEED_MAX_TPS = 10_000;
 
 interface OutputTokensPerSecondInput {
   outputTokens: unknown;
   latencyMs: unknown;
   firstTokenMs?: unknown;
   dataSource?: unknown;
+  statusCode?: unknown;
+}
+
+function isSuccessStatusOrUnset(statusCode: unknown): boolean {
+  if (statusCode == null) return true;
+  const code = parseFiniteNumber(statusCode);
+  return code != null && code >= 200 && code < 300;
 }
 
 /**
@@ -235,37 +241,62 @@ export function getGenerationMs(
   if (isSessionLogRequest(log)) return null;
   const latencyMs = parseFiniteNumber(log.latencyMs);
   const firstTokenMs = parseFiniteNumber(log.firstTokenMs);
-  if (latencyMs == null || firstTokenMs == null) return null;
+  if (latencyMs == null || firstTokenMs == null || firstTokenMs < 0) {
+    return null;
+  }
   const generationMs = latencyMs - firstTokenMs;
   return generationMs > 0 ? generationMs : null;
 }
 
-export function isProxyRequest(log: OutputTokensPerSecondInput): boolean {
-  return log.dataSource == null || log.dataSource === "proxy";
-}
+// 生成窗口短于此值时不算速度：中转站缓冲后一次性吐出、或短回复整段落在
+// 同一个网络包里，窗口只剩几毫秒，算出来的是传输突发而不是生成速度。
+export const SPEED_MIN_GENERATION_MS = 100;
 
-/** 这条请求是不是从会话日志导入的（不是路由服务记的）。 */
-export function isSessionLogRequest(log: OutputTokensPerSecondInput): boolean {
-  return (
-    typeof log.dataSource === "string" &&
-    log.dataSource !== "" &&
-    log.dataSource !== "proxy"
-  );
-}
-
-export function isSpeedEligible(log: OutputTokensPerSecondInput): boolean {
+/**
+ * 判断一条已达输出门槛、且带首字计时的成功路由请求是否因为传输突发/中转缓冲而被排除。
+ */
+export function isSpeedBurstExcluded(log: OutputTokensPerSecondInput): boolean {
+  if (isSessionLogRequest(log) || !isSuccessStatusOrUnset(log.statusCode)) {
+    return false;
+  }
   const outputTokens = parseFiniteNumber(log.outputTokens);
+  const firstTokenMs = parseFiniteNumber(log.firstTokenMs);
+  const generationMs = getGenerationMs(log);
+  if (
+    outputTokens == null ||
+    outputTokens < SPEED_MIN_OUTPUT_TOKENS ||
+    firstTokenMs == null ||
+    firstTokenMs < 0
+  ) {
+    return false;
+  }
+  if (generationMs == null || generationMs < SPEED_MIN_GENERATION_MS) {
+    return true;
+  }
+  return outputTokens * 1000 > SPEED_MAX_TPS * generationMs;
+}
+
+/**
+ * 这条请求能不能算速度（与后端 `speed_eligible_sql` 同口径）：
+ * 成功的路由请求、输出 ≥ 100 token、生成时间 ≥ 100ms、速度 ≤ 10,000 tok/s。
+ */
+export function isSpeedEligible(log: OutputTokensPerSecondInput): boolean {
+  if (!isSuccessStatusOrUnset(log.statusCode)) return false;
+  const outputTokens = parseFiniteNumber(log.outputTokens);
+  const firstTokenMs = parseFiniteNumber(log.firstTokenMs);
   const generationMs = getGenerationMs(log);
   return (
-    isProxyRequest(log) &&
     outputTokens != null &&
     outputTokens >= SPEED_MIN_OUTPUT_TOKENS &&
+    firstTokenMs != null &&
+    firstTokenMs >= 0 &&
     generationMs != null &&
-    generationMs >= SPEED_MIN_GENERATION_MS
+    generationMs >= SPEED_MIN_GENERATION_MS &&
+    outputTokens * 1000 <= SPEED_MAX_TPS * generationMs
   );
 }
 
-/** 单条速度（tok/s）：输出 token ÷ (生成时间 / 1000)；不满足条件返回 null。 */
+/** 单条速度（tok/s）= 输出 token ÷ ((耗时 − 首字) / 1000)；不满足条件返回 null。 */
 export function getOutputTokensPerSecond(
   log: OutputTokensPerSecondInput,
 ): number | null {
@@ -276,21 +307,32 @@ export function getOutputTokensPerSecond(
   return Number.isFinite(tps) && tps > 0 ? tps : null;
 }
 
-/** Session-log speed has no output-count threshold; any positive output with a
- * measurable duration contributes, including short responses.
+/**
+ * 估算速度的输出门槛。会话日志导入的请求，耗时是按日志时间戳估的、含首字等待，
+ * 只有一部分减得掉；输出越少首字占比越大、算出来越偏低，所以门槛比精确口径高。
  */
-export const SPEED_ESTIMATE_MIN_OUTPUT_TOKENS = 1;
+export const SPEED_ESTIMATE_MIN_OUTPUT_TOKENS = 200;
 
-/** Session-log estimates only require a positive duration. */
-export const SPEED_ESTIMATE_MIN_DURATION_MS = 1;
+/** 估算耗时短于此值时不估速度：输出 200 token 以上却不到 1 秒，多半是起点取晚了。 */
+export const SPEED_ESTIMATE_MIN_DURATION_MS = 1000;
+
+/** 这条请求是不是从会话日志导入的（不是路由服务记的）。 */
+export function isSessionLogRequest(log: { dataSource?: unknown }): boolean {
+  return (
+    typeof log.dataSource === "string" &&
+    log.dataSource !== "" &&
+    log.dataSource !== "proxy"
+  );
+}
 
 /**
- * 会话日志单条估算速度的前提条件。
- * The estimate includes first-token wait time and therefore uses the full duration.
+ * 这条请求能不能估速度（和后端 `speed_estimate_eligible_sql` 同口径）：会话日志导入、
+ * 成功请求、输出不少于 200 token、估算耗时不短于 1 秒、估算速度不超过 10,000 tok/s。
  */
 export function isSpeedEstimateEligible(
   log: OutputTokensPerSecondInput,
 ): boolean {
+  if (!isSuccessStatusOrUnset(log.statusCode)) return false;
   const outputTokens = parseFiniteNumber(log.outputTokens);
   const latencyMs = parseFiniteNumber(log.latencyMs);
   return (
@@ -298,24 +340,66 @@ export function isSpeedEstimateEligible(
     outputTokens != null &&
     outputTokens >= SPEED_ESTIMATE_MIN_OUTPUT_TOKENS &&
     latencyMs != null &&
-    latencyMs >= SPEED_ESTIMATE_MIN_DURATION_MS
+    latencyMs >= SPEED_ESTIMATE_MIN_DURATION_MS &&
+    outputTokens * 1000 <= SPEED_MAX_TPS * latencyMs
   );
 }
 
-/** 单条估算速度（tok/s）：输出 token ÷ (估算耗时 / 1000)，含首字等待；不满足条件返回 null。 */
+/**
+ * 估算速度能减首字的来源：Claude Code 和 Codex 的首字从思考开始算，减掉的只是等待。
+ * 🔴 别的来源没核实过之前不要加：Antigravity 的首字含整段隐藏思考，而输出 token
+ * 也含思考，减了会虚高几十倍。
+ */
+const FIRST_TOKEN_DEDUCTIBLE_SOURCES: readonly unknown[] = [
+  "session_log",
+  "codex_session",
+];
+
+/**
+ * 估算的生成时间（毫秒）= 估算耗时 − 推出来的首字（和后端 `speed_estimate_generation_sql`
+ * 同口径）。推不出首字、来源不能减、或减完不合理时返回 null，由调用方改用整段耗时。
+ */
+function getEstimatedGenerationMs(
+  log: OutputTokensPerSecondInput,
+): number | null {
+  if (!FIRST_TOKEN_DEDUCTIBLE_SOURCES.includes(log.dataSource)) return null;
+  const outputTokens = parseFiniteNumber(log.outputTokens);
+  const latencyMs = parseFiniteNumber(log.latencyMs);
+  const firstTokenMs = parseFiniteNumber(log.firstTokenMs);
+  if (
+    outputTokens == null ||
+    latencyMs == null ||
+    firstTokenMs == null ||
+    firstTokenMs < 0
+  ) {
+    return null;
+  }
+  const generationMs = latencyMs - firstTokenMs;
+  return generationMs >= SPEED_MIN_GENERATION_MS &&
+    outputTokens * 1000 <= SPEED_MAX_TPS * generationMs
+    ? generationMs
+    : null;
+}
+
+/**
+ * 单条估算速度（tok/s）= 输出 token ÷ 估算的生成时间；减不掉首字的用整段耗时，
+ * 含首字等待、偏低。不满足条件返回 null。
+ */
 export function getEstimatedTokensPerSecond(
   log: OutputTokensPerSecondInput,
 ): number | null {
   if (!isSpeedEstimateEligible(log)) return null;
   const outputTokens = parseFiniteNumber(log.outputTokens) as number;
-  const latencyMs = parseFiniteNumber(log.latencyMs) as number;
-  const tps = outputTokens / (latencyMs / 1000);
+  const durationMs =
+    getEstimatedGenerationMs(log) ??
+    (parseFiniteNumber(log.latencyMs) as number);
+  const tps = outputTokens / (durationMs / 1000);
   return Number.isFinite(tps) && tps > 0 ? tps : null;
 }
 
 /**
  * 汇总速度 = Σ输出 ÷ Σ生成时间（只算满足条件的请求），不是逐条平均——
- * 逐条平均会被短请求带歪。分子分母都来自后端汇总（或 [sumSpeedTotals]）。
+ * 逐条平均会被短请求带歪。分子分母都来自后端汇总。
  */
 export function getAggregateTokensPerSecond(
   outputTokens: unknown,
@@ -326,21 +410,6 @@ export function getAggregateTokensPerSecond(
   if (output == null || ms == null || output <= 0 || ms <= 0) return null;
   const tps = output / (ms / 1000);
   return Number.isFinite(tps) && tps > 0 ? tps : null;
-}
-
-/** 前端已有明细时的汇总：只累加满足条件的请求。 */
-export function sumSpeedTotals(logs: readonly OutputTokensPerSecondInput[]): {
-  outputTokens: number;
-  generationMs: number;
-} {
-  let outputTokens = 0;
-  let generationMs = 0;
-  for (const log of logs) {
-    if (!isSpeedEligible(log)) continue;
-    outputTokens += parseFiniteNumber(log.outputTokens) as number;
-    generationMs += getGenerationMs(log) as number;
-  }
-  return { outputTokens, generationMs };
 }
 
 /** tok/s 的显示：≥ 1 取整，否则一位小数；null 原样返回（界面显示「—」）。 */
@@ -370,7 +439,7 @@ export function formatEstimatedTokensPerSecond(
 
 /**
  * 表格和指标卡里的 Token 数：1 万以下写全（带千分位），以上压成最多 3 位有效数字
- * （38.2K、389K、38.2M），精确值放进 title。四种语言都用 K/M/B，和画板一致。
+ * （48.2K、189K、18.2M），精确值放进 title。四种语言都用 K/M/B，和画板一致。
  */
 export function formatTokensCompact(value: unknown, locale?: string): string {
   const num = parseFiniteNumber(value);

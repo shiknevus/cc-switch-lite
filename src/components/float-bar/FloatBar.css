@@ -1,0 +1,232 @@
+/* LiteMonitor at 100% scale, single row, 12px readings. */
+.float-island {
+  --muted: #b8c1cd;
+  --motion: cubic-bezier(.3, .45, .55, 1);
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  color: #f7f9fc;
+  font: 12px/1 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.island-grip,
+.island-body {
+  position: absolute;
+  left: 50%;
+  translate: -50% 0;
+}
+
+.island-grip {
+  top: 0;
+  width: 92px;
+  height: 3px;
+  border-radius: 0 0 3px 3px;
+  background: linear-gradient(90deg, #64e1da, #b69eff);
+  opacity: .8;
+  transition: opacity 45ms linear calc(var(--close-duration) - 45ms);
+}
+
+.island-body {
+  top: 0;
+  width: max-content;
+  height: 3px;
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  background: linear-gradient(#171a20fd, #0c0e13fd);
+  box-shadow: inset 0 0 0 1px #96a3b53a;
+  clip-path: inset(0 calc(50% - 46px) round 17px);
+  border-radius: 17px;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    top var(--close-duration) var(--motion),
+    height var(--close-duration) var(--motion),
+    clip-path var(--close-duration) ease-in,
+    opacity 45ms linear calc(var(--close-duration) - 45ms);
+}
+
+.float-island[data-open="true"] .island-grip {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 55ms linear;
+}
+
+.float-island[data-open="true"] .island-body {
+  top: 5px;
+  height: 34px;
+  opacity: 1;
+  pointer-events: auto;
+  clip-path: inset(0 0 round 17px);
+  transition:
+    top 220ms var(--motion),
+    height 220ms var(--motion),
+    clip-path 220ms cubic-bezier(.25, .8, .45, 1),
+    opacity 40ms linear;
+}
+
+.island-content,
+.island-metrics,
+.island-tools,
+.island-ranges,
+.island-reading,
+.island-value {
+  display: flex;
+  align-items: center;
+}
+
+.island-content {
+  min-width: 0;
+  opacity: 0;
+  transition: opacity 80ms linear;
+}
+
+.float-island[data-open="true"] .island-content {
+  opacity: 1;
+  transition: opacity 128ms linear 70ms;
+}
+
+.island-viewport {
+  height: 28px;
+  overflow: clip;
+}
+
+.island-metrics {
+  width: max-content;
+  flex-wrap: wrap;
+}
+
+.float-island .island-next {
+  margin-inline: 2px;
+  width: 51px;
+  height: 28px;
+  background: #ffffff12;
+}
+
+.island-reading,
+.island-ranges {
+  position: relative;
+  flex: none;
+  height: 28px;
+}
+
+.island-reading {
+  padding: 0 6px 0 9px;
+  gap: 2px;
+  min-width: 72px;
+  cursor: grab;
+}
+
+.island-reading::before {
+  content: "";
+  position: absolute;
+  inset: 0 3px;
+  border-radius: 12px;
+}
+
+.island-reading:hover::before {
+  background: #ffffff11;
+}
+
+.island-reading::after,
+.island-ranges::after {
+  content: "";
+  position: absolute;
+  inset: 6px 0 6px auto;
+  width: 1px;
+  background: #ffffff26;
+}
+
+.island-reading * {
+  pointer-events: none;
+}
+
+.island-reading > svg {
+  width: 12px;
+  height: 12px;
+}
+
+.island-monochrome img {
+  filter: brightness(0) invert(1);
+}
+
+.island-value {
+  flex: 1;
+  justify-content: center;
+  padding-inline: 3px;
+  gap: 3px;
+  font-family: "Segoe UI Semibold", "Segoe UI", sans-serif;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.island-value small {
+  margin-top: 2px;
+  color: var(--muted);
+  font: 9px/1 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+}
+
+.float-island button {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color 100ms, background 100ms;
+}
+
+.float-island button:hover,
+.float-island button:focus-visible {
+  color: #f7f9fc;
+  background: #fff2;
+}
+
+.island-ranges {
+  padding-right: 6px;
+}
+
+.island-ranges button {
+  height: 24px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.island-ranges button[aria-pressed="true"] {
+  background: #64e1da21;
+  color: #64e1da;
+}
+
+.island-tools {
+  flex: none;
+  gap: 1px;
+  padding-left: 3px;
+}
+
+.island-tools button {
+  width: 30px;
+  height: 30px;
+}
+
+.island-tools svg {
+  width: 17px;
+  height: 17px;
+}
+
+.island-tools button[aria-pressed="false"] {
+  color: #a1a1aa;
+}
+
+.island-tools button[aria-pressed="true"] {
+  background: #a855f733;
+  color: #c084fc;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .float-island * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

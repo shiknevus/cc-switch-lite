@@ -59,7 +59,13 @@ pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
     let (show, toggle_float, sync_now, quit) = tray_texts(app);
 
     let show_item = MenuItem::with_id(app, MENU_SHOW, &show, true, None::<&str>)?;
-    let float_item = MenuItem::with_id(app, MENU_TOGGLE_FLOAT_BAR, &toggle_float, true, None::<&str>)?;
+    let float_item = MenuItem::with_id(
+        app,
+        MENU_TOGGLE_FLOAT_BAR,
+        &toggle_float,
+        true,
+        None::<&str>,
+    )?;
     let sync_item = MenuItem::with_id(app, MENU_SYNC_NOW, &sync_now, true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT, &quit, true, None::<&str>)?;
     let menu: Menu<_> = MenuBuilder::new(app)
