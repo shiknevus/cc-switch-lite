@@ -71,9 +71,7 @@ pub fn reconcile_auto_launch(settings: &settings::AppSettings) {
 }
 
 pub fn run() {
-    #[cfg(target_os = "windows")]
-    let startup_page_handled = std::sync::atomic::AtomicBool::new(false);
-    let mut builder = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // 单实例必须排在其它插件之前：第二个实例要在其余 setup 跑起来之前就被拦下
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             log::info!("检测到第二个实例，唤回已有窗口");
@@ -124,8 +122,9 @@ pub fn run() {
         });
 
     #[cfg(target_os = "windows")]
-    {
-        builder = builder.on_page_load(move |webview, payload| {
+    let builder = {
+        let startup_page_handled = AtomicBool::new(false);
+        builder.on_page_load(move |webview, payload| {
             if webview.label() == "main"
                 && payload.event() == tauri::webview::PageLoadEvent::Finished
                 && payload.url().scheme() != "about"
@@ -144,8 +143,8 @@ pub fn run() {
                     log::info!("主页面加载完成，主窗口已显示");
                 }
             }
-        });
-    }
+        })
+    };
 
     builder
         .setup(|app| {
