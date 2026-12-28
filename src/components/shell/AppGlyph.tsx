@@ -43,6 +43,8 @@ const APP_ICONS: Partial<Record<AppId, string>> = {
   "stepcode": new URL("../../icons/extracted/stepfun.svg", import.meta.url).href,
 };
 
+const MONOCHROME_ICONS = new Set<AppId>(["codex", "grokbuild", "opencode", "copilot"]);
+
 const APP_BADGE_ICON: Partial<Record<AppId, typeof Terminal>> = {
   claude: Terminal,
   "claude-desktop": Monitor,
@@ -72,7 +74,13 @@ export function AppGlyph({
       style={{ width: size + 2, height: size + 2 }}
     >
       {APP_ICONS[app] ? (
-        <img alt="" src={APP_ICONS[app]} width={size} height={size} />
+        <img
+          alt=""
+          src={APP_ICONS[app]}
+          width={size}
+          height={size}
+          className={MONOCHROME_ICONS.has(app) ? "app-glyph-monochrome" : undefined}
+        />
       ) : (
         <span className="font-semibold leading-none" style={{ fontSize: size * 0.8 }}>
           {app === "pi" ? "π" : APP_DISPLAY_NAME[app]?.[0] ?? "?"}

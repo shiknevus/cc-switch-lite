@@ -372,7 +372,7 @@ export function UsageTrendChart({
         <div className="flex items-center gap-2 tabular-nums">
           <span
             aria-hidden="true"
-            className="h-2 w-2 rounded-[2px] bg-chart-usage"
+            className="h-2 w-2 rounded-[2px] bg-chart-1"
           />
           <span className="text-fg-2">{metricLabel}</span>
           <span className="ms-auto ps-3">
@@ -453,7 +453,7 @@ export function UsageTrendChart({
               <Bar
                 dataKey={dataKey}
                 name={metricLabel}
-                fill="var(--chart-usage)"
+                fill="var(--chart-1)"
                 radius={[3, 3, 0, 0]}
                 maxBarSize={36}
                 isAnimationActive={false}
@@ -463,9 +463,9 @@ export function UsageTrendChart({
                 type="monotone"
                 dataKey={dataKey}
                 name={metricLabel}
-                stroke="var(--chart-usage)"
+                stroke="var(--chart-1)"
                 strokeWidth={2}
-                fill="var(--chart-usage)"
+                fill="var(--chart-1)"
                 fillOpacity={0.16}
                 dot={chartData.length === 1 ? { r: 3 } : false}
                 activeDot={{ r: 4 }}

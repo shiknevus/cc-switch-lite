@@ -408,8 +408,6 @@ export function FloatBar() {
                       app={app.appType as AppId}
                       size={12}
                       badgeClassName="hidden"
-                      className={["codex", "grokbuild", "opencode", "copilot"].includes(app.appType)
-                        ? "island-monochrome" : undefined}
                     />
                   }
                   value={money(app.cost, 2)}

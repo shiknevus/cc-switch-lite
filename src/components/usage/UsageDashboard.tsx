@@ -1,6 +1,6 @@
 ﻿import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/lib/toast";
 import {
   Check,
@@ -37,6 +37,7 @@ import {
   useModelStats,
   useProviderStats,
   useSessionUsageLastSync,
+  useUsageSummaryByApp,
 } from "@/lib/query/usage";
 import { useUsageEventBridge } from "@/hooks/useUsageEventBridge";
 import { useUsageAutoRefresh } from "@/hooks/useUsageAutoRefresh";
@@ -508,13 +509,26 @@ export function UsageDashboard({
     { appType, providerName },
     refetch,
   );
-  // 有没有任何用量（不分时间范围）：一条都没有时显示空状态
-  const { data: allTimeSummary } = useQuery({
-    queryKey: [...usageKeys.all, "all-time-summary"],
-    queryFn: () => usageApi.getUsageSummary(),
-    refetchInterval: refetch.refetchInterval,
-  });
-  const isEmpty = allTimeSummary != null && allTimeSummary.totalRequests === 0;
+  // Use the full scan history, independent of the applied filters. A quiet day
+  // or selecting one provider must not remove the other detected apps.
+  const { data: appHistory } = useUsageSummaryByApp(
+    { preset: "all" },
+    undefined,
+    refetch,
+  );
+  const detectedApps = useMemo(() => {
+    const seen = new Set(appHistory?.map(({ appType }) => appType));
+    return KNOWN_APP_TYPES.filter((app) => seen.has(app));
+  }, [appHistory]);
+  const isEmpty = appHistory?.length === 0;
+
+  useEffect(() => {
+    if (appHistory && appType !== "all" && !detectedApps.includes(appType)) {
+      setAppType("all");
+      setProviderName(undefined);
+      setModel(undefined);
+    }
+  }, [appHistory, appType, detectedApps]);
 
   const providerOptions = useMemo(() => {
     const counts = new Map<string, number>();
@@ -610,7 +624,7 @@ export function UsageDashboard({
   // 选中块是单独的滑块（SegmentThumb），切换应用时滑过去
   const appFilterIndicator = useSlidingIndicator<HTMLDivElement>(
     '[aria-pressed="true"]',
-    appType,
+    [appType, ...detectedApps].join(","),
   );
   const chipClass = (pressed: boolean) =>
     cn(
@@ -642,7 +656,7 @@ export function UsageDashboard({
           {t("usage.appFilter.all")}
         </button>
         {/* 应用只露图标，名字放悬停提示和 aria-label */}
-        {KNOWN_APP_TYPES.map((app) => (
+        {detectedApps.map((app) => (
           <HoverTip key={app} content={APP_DISPLAY_NAME[app]}>
             <button
               type="button"
@@ -1013,6 +1027,7 @@ export function UsageDashboard({
         onClose={() => setDetailRequestId(null)}
       />
       <UsageDataSourcesSheet
+        detectedApps={detectedApps}
         open={sourcesOpen}
         onOpenChange={setSourcesOpen}
         sessionAutoSyncEnabled={sessionAutoSyncEnabled}

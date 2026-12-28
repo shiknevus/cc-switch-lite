@@ -23,10 +23,18 @@
   top: 0;
   width: 92px;
   height: 3px;
-  border-radius: 0 0 3px 3px;
-  background: linear-gradient(90deg, #64e1da, #b69eff);
+  /* Match the half-pixel edges of LiteMonitor's antialiased 92 × 3 grip.
+     Keep the entire rectangle available for pointer input. */
   opacity: .8;
   transition: opacity 45ms linear calc(var(--close-duration) - 45ms);
+}
+
+.island-grip::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  clip-path: inset(.5px round 0 0 2px 2px);
+  background: linear-gradient(90deg, #64e1da, #b69eff);
 }
 
 .island-body {
@@ -147,10 +155,6 @@
 .island-reading > svg {
   width: 12px;
   height: 12px;
-}
-
-.island-monochrome img {
-  filter: brightness(0) invert(1);
 }
 
 .island-value {

@@ -367,12 +367,11 @@
       "cadenceOff": "自動スキャンはオフです。「今すぐ同期」を押したときだけスキャンします",
       "cadenceOn": "起動時にスキャンし、その後は設定した間隔で自動スキャンします",
       "codexHelpTitle": "Codex 使用量メンテナンスとは",
-      "coverage": "対応する {{count}} 個のアプリは {{apps}} です",
+      "coverage": "検出したアプリ {{count}} 件（{{apps}}）",
       "lastSynced": "前回の同期：{{time}}",
       "scanHelp": "Lite は各アプリが端末に保存したセッションログから使用量を読み取ります。",
       "scanHelpTitle": "セッションログとは",
-      "scanTitle": "セッションログを自動スキャン",
-      "unsupported": "Hermes と OpenClaw は使用量統計にまだ対応していません"
+      "scanTitle": "セッションログを自動スキャン"
     },
     "speed": "速度",
     "speedEstimatedValue": "≈ {{value}} tok/s",

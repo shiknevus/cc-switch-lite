@@ -391,6 +391,11 @@ body {
   color: hsl(var(--foreground));
 }
 
+html.dark .app-glyph-monochrome,
+.float-island .app-glyph-monochrome {
+  filter: brightness(0) invert(1);
+}
+
 html.dark {
   color-scheme: dark;
 }

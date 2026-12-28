@@ -367,12 +367,11 @@
       "cadenceOff": "Auto scan is off; logs are scanned only when you click Sync Now",
       "cadenceOn": "Scans on startup and then at the selected interval",
       "codexHelpTitle": "What does Codex usage maintenance do?",
-      "coverage": "Scans {{count}} apps including {{apps}}",
+      "coverage": "Detected apps ({{count}}) · {{apps}}",
       "lastSynced": "last synced: {{time}}",
       "scanHelp": "Lite reads usage from session logs stored locally by each app.",
       "scanHelpTitle": "What are session logs?",
-      "scanTitle": "Scan session logs automatically",
-      "unsupported": "Hermes and OpenClaw don't support usage stats yet"
+      "scanTitle": "Scan session logs automatically"
     },
     "speed": "Speed",
     "speedEstimatedValue": "≈ {{value}} tok/s",

@@ -367,12 +367,11 @@
       "cadenceOff": "自动扫描已关闭，只在点「立即同步」时扫描",
       "cadenceOn": "启动时扫描一次，随后按设置的间隔自动扫描",
       "codexHelpTitle": "Codex 用量维护做什么",
-      "coverage": "支持 {{count}} 个应用，包括 {{apps}}",
+      "coverage": "已检测到 {{count}} 个应用（{{apps}}）",
       "lastSynced": "上次同步：{{time}}",
       "scanHelp": "Lite 从各应用保存在本机的会话记录中读取用量。",
       "scanHelpTitle": "会话日志是什么",
-      "scanTitle": "自动扫描会话日志",
-      "unsupported": "Hermes、OpenClaw 暂不支持用量统计"
+      "scanTitle": "自动扫描会话日志"
     },
     "speed": "速度",
     "speedEstimatedValue": "≈ {{value}} tok/s",

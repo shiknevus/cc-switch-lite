@@ -367,12 +367,11 @@
       "cadenceOff": "自動掃描已關閉，只在點「立即同步」時掃描",
       "cadenceOn": "啟動時掃描一次，之後依設定的間隔自動掃描",
       "codexHelpTitle": "Codex 用量維護做什麼",
-      "coverage": "支援 {{count}} 個應用程式，包括 {{apps}}",
+      "coverage": "已偵測到 {{count}} 個應用程式（{{apps}}）",
       "lastSynced": "上次同步：{{time}}",
       "scanHelp": "Lite 從各應用程式儲存在本機的工作階段記錄中讀取用量。",
       "scanHelpTitle": "工作階段日誌是什麼",
-      "scanTitle": "自動掃描工作階段日誌",
-      "unsupported": "Hermes、OpenClaw 暫不支援用量統計"
+      "scanTitle": "自動掃描工作階段日誌"
     },
     "speed": "速度",
     "speedEstimatedValue": "≈ {{value}} tok/s",
