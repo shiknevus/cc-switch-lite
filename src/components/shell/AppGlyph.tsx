@@ -37,6 +37,7 @@ const APP_ICONS: Partial<Record<AppId, string>> = {
   "mcode": new URL("../../icons/extracted/minimax.svg", import.meta.url).href,
   "dsh": new URL("../../icons/extracted/deepseek.svg", import.meta.url).href,
   "kimi": new URL("../../icons/extracted/kimi.svg", import.meta.url).href,
+  "agy": new URL("../../icons/extracted/antigravity.svg", import.meta.url).href,
   "copilot": new URL("../../icons/extracted/githubcopilot.svg", import.meta.url).href,
   "qoder": new URL("../../icons/extracted/qoder.svg", import.meta.url).href,
   "zcode": new URL("../../icons/extracted/zcode.png", import.meta.url).href,
