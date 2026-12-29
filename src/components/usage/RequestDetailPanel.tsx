@@ -332,6 +332,7 @@ function useDetailSections(request: RequestLog) {
               key: "speed",
               label: t("usage.speed"),
               value:
+                request.dataSource !== "codex_session" &&
                 request.outputTokens < SPEED_ESTIMATE_MIN_OUTPUT_TOKENS
                   ? t("usage.detail.speedEstimateTooFew")
                   : "—",
@@ -344,12 +345,15 @@ function useDetailSections(request: RequestLog) {
           title: `${fmtInt(latency, locale)} ms`,
         },
       ];
-      // 首字也是按时间戳推出来的；第一块不是思考、或 Codex 一开头就调工具时推不出来
-      if (firstToken != null) {
+      if (firstToken != null || request.dataSource === "codex_session") {
         performance.splice(1, 0, {
           key: "ttft",
           label: t("usage.detail.firstTokenEstimated"),
-          value: `${(firstToken / 1000).toFixed(1)}s`,
+          muted: firstToken == null,
+          value:
+            firstToken == null
+              ? t("usage.detail.noFirstTokenCodex")
+              : `${(firstToken / 1000).toFixed(1)}s`,
         });
       }
     }

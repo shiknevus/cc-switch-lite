@@ -34,6 +34,7 @@ import {
   formatFirstTokenSeconds,
   formatOutputTokensPerSecond,
   formatTokensCompact,
+  getEstimatedGenerationMs,
   getLocaleFromLanguage,
   isSessionLogRequest,
   parseFiniteNumber,
@@ -655,7 +656,11 @@ export function RequestLogTable({
       speed: (
         <td
           className={cn(usageTable.td, tps == null && usageTable.muted)}
-          title={timingTip}
+          title={
+            estimatedTps != null && timing && getEstimatedGenerationMs(log) == null
+              ? t("usage.estimatedTimingTip", timing)
+              : timingTip
+          }
         >
           {tps == null ? (
             "—"
@@ -676,7 +681,11 @@ export function RequestLogTable({
             usageTable.td,
             firstTokenText == null && usageTable.muted,
           )}
-          title={timingTip}
+          title={
+            firstTokenText == null && log.dataSource === "codex_session"
+              ? t("usage.detail.noFirstTokenCodex")
+              : timingTip
+          }
         >
           {isSession && firstTokenText != null && "≈"}
           {firstTokenText ?? "—"}

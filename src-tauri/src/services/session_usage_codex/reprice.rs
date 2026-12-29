@@ -3,12 +3,10 @@
 
 use super::*;
 
-pub(super) const VERSION: &str = "codex-pricing-v1";
-
 pub(super) fn mark_checked(db: &Database, path: &str) -> Result<(), AppError> {
     lock_conn!(db.conn).prepare_cached(
         "UPDATE session_log_sync SET parser_state = ?1 WHERE file_path = ?2 AND parser_state IS NULL",
-    )?.execute([VERSION, path])?;
+    )?.execute([PARSER_VERSION, path])?;
     Ok(())
 }
 

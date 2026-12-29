@@ -326,8 +326,8 @@ export function isSessionLogRequest(log: { dataSource?: unknown }): boolean {
 }
 
 /**
- * 这条请求能不能估速度（和后端 `speed_estimate_eligible_sql` 同口径）：会话日志导入、
- * 成功请求、输出不少于 200 token、估算耗时不短于 1 秒、估算速度不超过 10,000 tok/s。
+ * 明细中 Codex 的短回复也可估算，汇总仍由后端按 200 token 筛选。
+ * 耗时至少 1 秒且速度不超过 10,000 tok/s，排除计时异常。
  */
 export function isSpeedEstimateEligible(
   log: OutputTokensPerSecondInput,
@@ -335,10 +335,12 @@ export function isSpeedEstimateEligible(
   if (!isSuccessStatusOrUnset(log.statusCode)) return false;
   const outputTokens = parseFiniteNumber(log.outputTokens);
   const latencyMs = parseFiniteNumber(log.latencyMs);
+  const minOutput =
+    log.dataSource === "codex_session" ? 1 : SPEED_ESTIMATE_MIN_OUTPUT_TOKENS;
   return (
     isSessionLogRequest(log) &&
     outputTokens != null &&
-    outputTokens >= SPEED_ESTIMATE_MIN_OUTPUT_TOKENS &&
+    outputTokens >= minOutput &&
     latencyMs != null &&
     latencyMs >= SPEED_ESTIMATE_MIN_DURATION_MS &&
     outputTokens * 1000 <= SPEED_MAX_TPS * latencyMs
@@ -359,7 +361,7 @@ const FIRST_TOKEN_DEDUCTIBLE_SOURCES: readonly unknown[] = [
  * 估算的生成时间（毫秒）= 估算耗时 − 推出来的首字（和后端 `speed_estimate_generation_sql`
  * 同口径）。推不出首字、来源不能减、或减完不合理时返回 null，由调用方改用整段耗时。
  */
-function getEstimatedGenerationMs(
+export function getEstimatedGenerationMs(
   log: OutputTokensPerSecondInput,
 ): number | null {
   if (!FIRST_TOKEN_DEDUCTIBLE_SOURCES.includes(log.dataSource)) return null;

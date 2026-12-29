@@ -52,6 +52,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 mod reprice;
+mod stream_timing;
+
+const PARSER_VERSION: &str = "codex-stream-timing-v2";
 
 const CODEX_THREAD_REQUEST_ID_PREFIX: &str = "codex_session:thread-v1";
 
@@ -262,13 +265,13 @@ fn head_str<'a>(head: &'a [u8], needle: &[u8]) -> Option<&'a str> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum TimingLine {
+enum TimingLine<'a> {
     /// 下一次请求只会在它之后发出：用户消息、`turn_context`
     Boundary,
     /// 工具结果，同样是下一次请求的起点
     ToolOutput,
     /// 模型输出的一项（思考、回复、工具调用），写在这一项生成完的时刻
-    ModelOutput,
+    ModelOutput(Option<&'a str>),
     /// `token_usage_record`：响应结束时写的用量记录（新版 Codex 才有）
     UsageRecord,
     /// 一轮开始（`task_started`）或被中断（`turn_aborted`）：没等到 `token_count`
@@ -279,29 +282,32 @@ enum TimingLine {
     OutputItemStarted(i64),
 }
 
-fn classify_timing_line(line: &str) -> Option<(i64, TimingLine)> {
+fn classify_timing_line(line: &str) -> Option<(i64, TimingLine<'_>)> {
     let bytes = line.as_bytes();
     let head = &bytes[..bytes.len().min(LINE_HEAD_BYTES)];
     let (envelope, payload) = match find_bytes(head, b"\"payload\":{") {
         Some(at) => head.split_at(at),
         None => (head, &[][..]),
     };
+    let model_output = || TimingLine::ModelOutput(head_str(payload, b"\"id\":\""));
     let kind = match head_str(envelope, b"\"type\":\"")? {
         "turn_context" => TimingLine::Boundary,
         "token_usage_record" => TimingLine::UsageRecord,
         "response_item" => match head_str(payload, b"\"type\":\"")? {
             "message" => match head_str(payload, b"\"role\":\"")? {
-                "assistant" => TimingLine::ModelOutput,
+                "assistant" => model_output(),
                 _ => TimingLine::Boundary,
             },
-            "reasoning" => TimingLine::ModelOutput,
+            "reasoning" => model_output(),
             item if item.ends_with("_output") => TimingLine::ToolOutput,
-            item if item.ends_with("_call") => TimingLine::ModelOutput,
+            item if item.ends_with("_call") => model_output(),
             _ => return None,
         },
         "event_msg" => match head_str(payload, b"\"type\":\"")? {
             "task_started" | "turn_aborted" => TimingLine::TurnReset,
-            "item_completed" => output_item_started_ms(line, payload)?,
+            "item_completed" => {
+                TimingLine::OutputItemStarted(output_item_started_ms(line, payload)?)
+            }
             _ => return None,
         },
         _ => return None,
@@ -313,15 +319,14 @@ fn classify_timing_line(line: &str) -> Option<(i64, TimingLine)> {
 /// `item_completed` 行里模型输出项（思考、回复）的开始时刻。工具执行、用户消息
 /// 这类项不是模型输出，不看。`started_at_ms` 写在 `item` 之后、可能超出行头，
 /// 要解析整行；这类行很短（实测中位数约 400 字节）。
-fn output_item_started_ms(line: &str, payload_head: &[u8]) -> Option<TimingLine> {
+fn output_item_started_ms(line: &str, payload_head: &[u8]) -> Option<i64> {
     let item_at = find_bytes(payload_head, b"\"item\":{")?;
     match head_str(&payload_head[item_at..], b"\"type\":\"")? {
         "Reasoning" | "AgentMessage" => {}
         _ => return None,
     }
     let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
-    let started_at_ms = value.get("payload")?.get("started_at_ms")?.as_i64()?;
-    Some(TimingLine::OutputItemStarted(started_at_ms))
+    value.get("payload")?.get("started_at_ms")?.as_i64()
 }
 
 /// 按事件顺序估每次请求的耗时。Codex 日志没有请求级计时，而且各版本的
@@ -342,7 +347,7 @@ fn output_item_started_ms(line: &str, payload_head: &[u8]) -> Option<TimingLine>
 ///
 /// 首字时间：新版 Codex 给每个模型输出项记了开始生成的时刻（`item_completed` 的
 /// `started_at_ms`），取这次请求里最早的一项减去起点。响应一开头就是工具调用、
-/// 没有思考和回复项时推不出来。
+/// 没有思考和回复项时，仍可从本机流式日志匹配第一个输出项。
 ///
 /// 请求被中断或出错时等不到 `token_count`，它留下的起点要在下一轮开始时清掉，
 /// 否则会被下一次请求沿用。只在 `task_started` / `turn_aborted` 上清，不在用户
@@ -358,6 +363,7 @@ struct RequestTimer {
     usage_record: Option<(i64, CumulativeTokens)>,
     /// 这次请求里最早开始生成的输出项的时刻，即首字。
     first_output_ms: Option<i64>,
+    stream_start_ms: Option<i64>,
 }
 
 /// 两行的时间戳相差不超过这个毫秒数，就算是同一批写出的（实测相差 0–1 毫秒，
@@ -365,7 +371,7 @@ struct RequestTimer {
 const SAME_FLUSH_SLACK_MS: i64 = 100;
 
 impl RequestTimer {
-    fn observe_line(&mut self, line: &str) {
+    fn observe_line(&mut self, line: &str, starts: &stream_timing::Starts) {
         let Some((timestamp_ms, kind)) = classify_timing_line(line) else {
             return;
         };
@@ -379,13 +385,19 @@ impl RequestTimer {
                     self.tool_output_after_model_output_ms = Some(timestamp_ms);
                 }
             }
-            TimingLine::ModelOutput => {
+            TimingLine::ModelOutput(id) => {
                 let trails_token_count = self.request_start_ms.is_none()
                     && self
                         .last_token_count_ms
                         .is_some_and(|at| timestamp_ms - at <= SAME_FLUSH_SLACK_MS);
                 if trails_token_count {
                     return;
+                }
+                // 只匹配第一项。滚动日志可能已丢失开头，后续项不能代替首字。
+                if self.last_model_output_ms.is_none() {
+                    self.stream_start_ms = id
+                        .and_then(|id| starts.get(id).copied())
+                        .filter(|at| *at <= timestamp_ms + SAME_FLUSH_SLACK_MS);
                 }
                 if self.request_start_ms.is_none() {
                     self.request_start_ms = self.last_boundary_ms;
@@ -431,6 +443,7 @@ impl RequestTimer {
     ) -> Option<EstimatedTiming> {
         let start_ms = self.request_start_ms.or(self.last_boundary_ms);
         let first_output_ms = self.first_output_ms;
+        let stream_start_ms = self.stream_start_ms;
         let record_end_ms = self
             .usage_record
             .take()
@@ -465,9 +478,10 @@ impl RequestTimer {
         let latency_ms = estimated_latency_ms(start_ms, end_ms?)?;
         Some(EstimatedTiming {
             latency_ms,
-            first_token_ms: first_output_ms.and_then(|first_output_ms| {
-                estimated_first_token_ms(start_ms, first_output_ms, latency_ms)
-            }),
+            first_token_ms: first_output_ms
+                .into_iter()
+                .chain(stream_start_ms)
+                .find_map(|at| estimated_first_token_ms(start_ms, at, latency_ms)),
         })
     }
 }
@@ -870,6 +884,7 @@ struct CodexSyncPass<'a> {
     /// rollout 逻辑文件名（去掉 `.zst`）→ 记过游标的路径，供游标继承按名查找
     rollout_cursor_paths: HashMap<String, Vec<String>>,
     pricing: HashMap<String, Option<ModelPricing>>,
+    stream_log: Option<rusqlite::Connection>,
 }
 
 impl<'a> CodexSyncPass<'a> {
@@ -897,6 +912,7 @@ impl<'a> CodexSyncPass<'a> {
             cursors,
             rollout_cursor_paths,
             pricing: HashMap::new(),
+            stream_log: None,
         }
     }
 }
@@ -1158,6 +1174,7 @@ pub(crate) fn sync_codex_usage_with_cursors(
     let files = collect_codex_session_files(&codex_dir);
     let rollout_index = build_rollout_index(&files);
     let mut pass = CodexSyncPass::from_cursors(std::borrow::Cow::Borrowed(cursors));
+    pass.stream_log = stream_timing::open(&codex_dir);
 
     let mut result = SessionSyncResult {
         imported: 0,
@@ -1415,13 +1432,14 @@ fn parse_codex_file(
     file_path: &Path,
     root_thread_id: Option<String>,
 ) -> Result<ParsedCodexFile, AppError> {
-    parse_codex_file_with_index(file_path, root_thread_id, None)
+    parse_codex_file_with_index(file_path, root_thread_id, None, &HashMap::new())
 }
 
 fn parse_codex_file_with_index(
     file_path: &Path,
     root_thread_id: Option<String>,
     rollout_index: Option<&RolloutIndex>,
+    starts: &stream_timing::Starts,
 ) -> Result<ParsedCodexFile, AppError> {
     #[cfg(test)]
     tests::record_codex_parse(file_path);
@@ -1503,7 +1521,7 @@ fn parse_codex_file_with_index(
             continue;
         }
 
-        timer.observe_line(line);
+        timer.observe_line(line, starts);
 
         if !is_usage_line(line) {
             continue;
@@ -2446,7 +2464,7 @@ fn update_codex_sync_state_on_conn(
         "UPDATE session_log_sync
          SET last_byte_offset = ?1, parser_state = ?3, reasoning_effort_synced = 1
          WHERE file_path = ?2",
-        rusqlite::params![parsed.observed_bytes, file_path, reprice::VERSION],
+        rusqlite::params![parsed.observed_bytes, file_path, PARSER_VERSION],
     )?;
     Ok(())
 }
@@ -2876,16 +2894,40 @@ fn sync_single_codex_file(
     let (last_modified, last_offset) = get_codex_sync_state(db, file_path, pass)?;
 
     // 旧游标仍有效。只给现存的精确 request_id 补元数据，不能重放已汇总用量。
-    let effort_synced = pass
-        .cursors
-        .get(&file_path_str)
-        .is_some_and(|cursor| cursor.reasoning_effort_synced);
-    let backfilled = if last_offset > 0 && !effort_synced {
-        let parsed = parse_codex_file_with_index(
+    let cursor = pass.cursors.get(&file_path_str);
+    // Windows 上写入期间 mtime 可能不变，仍需比较文件长度。
+    let unchanged = file_modified == last_modified
+        && cursor.and_then(|c| c.last_byte_offset) == i64::try_from(file_size).ok();
+    let need_effort = last_offset > 0 && !cursor.is_some_and(|c| c.reasoning_effort_synced);
+    let state = cursor.and_then(|c| c.parser_state.as_deref());
+    let legacy = last_offset > 0 && state.is_none();
+    let check_timing = last_offset > 0 && state == Some("codex-pricing-v1");
+    let starts = if !unchanged || check_timing || legacy {
+        pass.stream_log.as_ref().and_then(|conn| {
+            let thread = leading_thread_id_from_filename(file_path)
+                .or_else(|| thread_id_from_filename(file_path))?;
+            stream_timing::load(conn, &thread).ok()
+        })
+    } else {
+        None
+    };
+    let checked_timing = check_timing && starts.is_some();
+    let starts = starts.unwrap_or_default();
+    let need_timing = (checked_timing || legacy) && !starts.is_empty();
+    let backfilled = if need_effort || need_timing {
+        Some(parse_codex_file_with_index(
             file_path,
             thread_id_from_filename(file_path),
             Some(rollout_index),
-        )?;
+            &starts,
+        )?)
+    } else {
+        None
+    };
+    if let Some(parsed) = backfilled.as_ref().filter(|_| need_timing) {
+        stream_timing::backfill(db, parsed, last_offset)?;
+    }
+    if let Some(parsed) = backfilled.as_ref().filter(|_| need_effort) {
         let conn = lock_conn!(db.conn);
         let tx = conn.unchecked_transaction()?;
         let mut updated = 0;
@@ -2918,24 +2960,14 @@ fn sync_single_codex_file(
         if updated > 0 {
             crate::usage_events::notify_log_recorded();
         }
-        Some(parsed)
-    } else {
-        None
-    };
+    }
 
-    // Windows may keep mtime unchanged while Codex holds its write handle open.
-    // Legacy cursors have no byte offset: rescan once to catch up and persist it.
-    let last_byte_offset = pass
-        .cursors
-        .get(&file_path_str)
-        .and_then(|c| c.last_byte_offset);
-    let legacy = last_offset > 0
-        && pass
-            .cursors
-            .get(&file_path_str)
-            .is_none_or(|cursor| cursor.parser_state.is_none());
-    let unchanged =
-        file_modified == last_modified && last_byte_offset == i64::try_from(file_size).ok();
+    if unchanged && checked_timing {
+        lock_conn!(db.conn).execute(
+            "UPDATE session_log_sync SET parser_state = ?1 WHERE file_path = ?2 AND parser_state = 'codex-pricing-v1'",
+            [PARSER_VERSION, &file_path_str],
+        )?;
+    }
     if unchanged && (!legacy || !reprice::has_retained_usage(db, file_path)?) {
         return Ok(CodexFileSyncResult::default());
     }
@@ -2982,6 +3014,7 @@ fn sync_single_codex_file(
             file_path,
             thread_id_from_filename(file_path),
             Some(rollout_index),
+            &starts,
         )?,
     };
     if !parsed.has_billable_tokens {

@@ -1819,7 +1819,12 @@ fn test_parse_codex_file_recognizes_branch_thread_paginated_continuation() -> Re
     );
 
     let index = build_rollout_index(&[root, file.clone()]);
-    let parsed = parse_codex_file_with_index(&file, thread_id_from_filename(&file), Some(&index))?;
+    let parsed = parse_codex_file_with_index(
+        &file,
+        thread_id_from_filename(&file),
+        Some(&index),
+        &HashMap::new(),
+    )?;
 
     assert!(
         matches!(parsed.parent, ParentResolution::Continuation { .. }),
@@ -5281,6 +5286,96 @@ fn test_latency_ends_at_usage_record_not_at_delayed_token_count() -> Result<(), 
         .collect();
     assert_eq!(stored, vec![8_500, 10_299]);
     Ok(())
+}
+
+#[test]
+fn codex_stream_starts_fill_only_matching_first_items_and_retained_rows() -> Result<(), AppError> {
+    let dir = tempdir().unwrap();
+    assert!(stream_timing::open(dir.path()).is_none());
+    let log = rusqlite::Connection::open(dir.path().join("logs_2.sqlite"))?;
+    log.execute_batch("CREATE TABLE logs(thread_id TEXT, target TEXT, ts INTEGER, ts_nanos INTEGER, feedback_log_body TEXT)")?;
+    for (thread, sec, prefix, id) in [
+        (PARENT_ID, 2, "", "tool"),
+        (PARENT_ID, 1, "output_item_done", "done"),
+        (CHILD_A_ID, 1, "", "tool"),
+        (PARENT_ID, 7, "", "later"),
+        (PARENT_ID, 12, "", "reason"),
+        (PARENT_ID, 17, "", "saved"),
+    ] {
+        log.execute(
+            "INSERT INTO logs VALUES (?1, 'codex_core::stream_events_utils', ?2, 123456789, ?3)",
+            rusqlite::params![
+                thread,
+                1_790_910_000 + sec,
+                format!(r#"{prefix}: Output item item_type="custom_tool_call" item_id="{id}""#)
+            ],
+        )?;
+    }
+    let starts = stream_timing::load(&log, PARENT_ID)?;
+    assert_eq!(starts.len(), 4);
+    assert_eq!(starts["tool"], 1_790_910_002_123);
+    let file = rollout_path(dir.path(), PARENT_ID);
+    let lines = [
+        session_meta(PARENT_ID).to_string(),
+        raw_line(
+            "2026-10-02T03:00:00Z",
+            "turn_context",
+            r#"{"model":"gpt-5"}"#,
+        ),
+        raw_item(
+            "2026-10-02T03:00:04Z",
+            r#"{"type":"custom_tool_call","id":"tool"}"#,
+        ),
+        raw_token_count("2026-10-02T03:00:05Z", (100, 49), (100, 49)),
+        raw_item(
+            "2026-10-02T03:00:06Z",
+            r#"{"type":"reasoning","id":"done"}"#,
+        ),
+        raw_item(
+            "2026-10-02T03:00:09Z",
+            r#"{"type":"custom_tool_call","id":"later"}"#,
+        ),
+        raw_token_count("2026-10-02T03:00:10Z", (200, 135), (100, 86)),
+        raw_item(
+            "2026-10-02T03:00:13Z",
+            r#"{"type":"reasoning","id":"reason"}"#,
+        ),
+        raw_item_completed("2026-10-02T03:00:14Z", "Reasoning", 1_790_910_011_500),
+        raw_token_count("2026-10-02T03:00:15Z", (300, 274), (100, 139)),
+        raw_item(
+            "2026-10-02T03:00:18Z",
+            r#"{"type":"message","role":"assistant","id":"saved"}"#,
+        ),
+        raw_token_count("2026-10-02T03:00:20Z", (400, 522), (100, 248)),
+    ];
+    fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let index = build_rollout_index(std::slice::from_ref(&file));
+    let db = Database::memory()?;
+    let sync = || {
+        let mut pass = CodexSyncPass::load(&db)?;
+        pass.stream_log = stream_timing::open(dir.path());
+        sync_single_codex_file(&db, &file, &index, &mut pass)
+    };
+    let timings = || -> Result<Vec<Option<i64>>, AppError> {
+        let conn = lock_conn!(db.conn);
+        let mut stmt =
+            conn.prepare("SELECT first_token_ms FROM proxy_request_logs ORDER BY created_at")?;
+        let values = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(values)
+    };
+    assert_eq!(sync()?.imported, 4);
+    assert_eq!(timings()?, vec![Some(2123), None, Some(1500), Some(2123)]);
+    lock_conn!(db.conn).execute_batch(
+        "UPDATE session_log_sync SET parser_state='codex-pricing-v1';
+         UPDATE proxy_request_logs SET first_token_ms=NULL;
+         UPDATE proxy_request_logs SET first_token_ms=500 WHERE output_tokens=248;
+         DELETE FROM proxy_request_logs WHERE output_tokens=139;",
+    )?;
+    assert_eq!(sync()?.imported, 0);
+    assert_eq!(timings()?, vec![Some(2123), None, Some(500)]);
+    assert_unchanged_codex_file_is_skipped(&db, &file)
 }
 
 #[test]
