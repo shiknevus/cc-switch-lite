@@ -22,16 +22,12 @@ pub mod usage_events;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::database::Database;
 use crate::store::AppState;
 
-/// 本次启动是否「静默」：不显示主窗口，只驻留托盘。
-///
-/// 在 setup 里按设置定下来，之后被两处显示窗口的路径读取（Windows 的
-/// on_page_load、其它平台的 setup）。用静态量而不是闭包捕获，是因为
-/// on_page_load 的回调在 builder 阶段就要注册，那时数据库还没打开。
+/// 记录本次是否由静默自启拉起，仅用于查询。窗口的创建和唤回不依赖此标记。
 static SILENT_STARTUP: AtomicBool = AtomicBool::new(false);
 
 /// 静默启动时不弹主窗口，只留托盘。
@@ -80,6 +76,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::all()
+                        - tauri_plugin_window_state::StateFlags::VISIBLE,
+                )
                 .with_denylist(&[float_bar::FLOAT_BAR_LABEL])
                 .build(),
         )
@@ -89,7 +89,12 @@ pub fn run() {
                 if window.label() == "float_bar" {
                     api.prevent_close();
                     let _ = window.hide();
-                    log::info!("悬浮窗关闭请求已处理：隐藏悬浮窗");
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(error) = float_bar::toggle_float_bar(app, Some(false)).await {
+                            log::warn!("关闭悬浮窗失败: {error}");
+                        }
+                    });
                     return;
                 }
 
@@ -112,6 +117,7 @@ pub fn run() {
                         // 连同任务栏图标一起收掉，否则窗口隐藏了任务栏还留一个空图标
                         let _ = window.set_skip_taskbar(true);
                     }
+                    let _ = window.emit_to("main", "main-window-parked", true);
                     log::info!("关闭请求已处理：隐藏到系统托盘，进程继续在后台运行");
                 } else {
                     api.prevent_close();
@@ -120,31 +126,6 @@ pub fn run() {
                 }
             }
         });
-
-    #[cfg(target_os = "windows")]
-    let builder = {
-        let startup_page_handled = AtomicBool::new(false);
-        builder.on_page_load(move |webview, payload| {
-            if webview.label() == "main"
-                && payload.event() == tauri::webview::PageLoadEvent::Finished
-                && payload.url().scheme() != "about"
-                && !startup_page_handled.swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
-                let window = webview.window();
-                let _ = window.set_decorations(false);
-                // 静默启动：窗口始终不露出来，只留托盘
-                if is_silent_startup() {
-                    let _ = window.hide();
-                    let _ = window.set_skip_taskbar(true);
-                    log::info!("静默启动：主页面已加载，主窗口保持隐藏");
-                } else {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                    log::info!("主页面加载完成，主窗口已显示");
-                }
-            }
-        })
-    };
 
     builder
         .setup(|app| {
@@ -215,23 +196,19 @@ pub fn run() {
             reconcile_auto_launch(&settings);
 
             // 托盘要在 AppState 之后建：菜单文案按数据库里的界面语言取
-            if let Err(e) = tray::create_tray(app.handle()) {
-                log::error!("创建系统托盘失败，关窗后将无法唤回窗口: {e}");
-            }
+            let tray_ready = tray::create_tray(app.handle())
+                .map_err(|e| {
+                    log::error!("创建系统托盘失败，显示主窗口: {e}");
+                })
+                .is_ok();
 
             // 初始化桌面悬浮顶栏/侧栏窗口
             float_bar::setup_float_bar(app.handle());
 
-            #[cfg(not(target_os = "windows"))]
-            if let Some(main_window) = app.get_webview_window("main") {
-                let _ = main_window.set_decorations(false);
-                if silent {
-                    let _ = main_window.hide();
-                    log::info!("静默启动：主窗口保持隐藏");
-                } else {
-                    let _ = main_window.show();
-                    let _ = main_window.set_focus();
-                }
+            if silent && tray_ready {
+                log::info!("静默启动：按需创建主窗口");
+            } else {
+                tray::show_main_window(app.handle());
             }
 
             let sync_db = db.clone();
@@ -268,10 +245,10 @@ pub fn run() {
                 // 错过的 tick 直接丢掉。一次扫描要是超过间隔，补发会连着打多次设置查询。
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(5000));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut last_sync = std::time::Instant::now();
+                let mut last_sync = interval.tick().await;
                 let mut last_prune = std::time::Instant::now();
                 loop {
-                    interval.tick().await;
+                    let scheduled = interval.tick().await;
 
                     // 每日在后台执行一次历史用量聚合剪枝，并和会话扫描共用同一把锁。
                     if last_prune.elapsed().as_secs() >= 86400 {
@@ -297,8 +274,8 @@ pub fn run() {
                     };
                     if settings.session_auto_sync_enabled {
                         let interval_ms = settings.usage_dashboard_refresh_interval_ms.max(5000);
-                        if last_sync.elapsed().as_millis() as u64 >= interval_ms {
-                            last_sync = std::time::Instant::now();
+                        if scheduled.duration_since(last_sync).as_millis() as u64 >= interval_ms {
+                            last_sync = scheduled;
                             let scan_db = ticker_db.clone();
                             if let Ok(_guard) =
                                 services::session_usage::session_sync_mutex().try_lock()
@@ -323,6 +300,7 @@ pub fn run() {
             commands::usage::get_provider_stats,
             commands::usage::get_model_stats,
             commands::usage::get_request_logs,
+            commands::usage::get_recent_requests,
             commands::usage::get_request_detail,
             commands::usage::get_model_pricing,
             commands::usage::update_model_pricing,
@@ -340,14 +318,28 @@ pub fn run() {
             commands::settings::set_auto_launch,
             commands::settings::get_auto_launch_status,
             commands::misc::is_silent_startup,
+            tray::release_hidden_main,
             commands::misc::open_dir,
             commands::misc::open_app_config_dir,
             commands::misc::set_window_theme,
             float_bar::set_float_bar_expanded,
             float_bar::toggle_float_bar,
+            float_bar::release_hidden_float,
             float_bar::reposition_float_bar,
             float_bar::open_main_window_from_float,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running cc-switch-lite application");
+        .build(tauri::generate_context!())
+        .expect("error while building cc-switch-lite application")
+        .run(|app, event| {
+            // Releasing the last WebView should leave the tray and synchronizer
+            // running. Explicit Quit and restart requests carry an exit code.
+            if let tauri::RunEvent::ExitRequested {
+                api, code: None, ..
+            } = event
+            {
+                if app.tray_by_id(tray::TRAY_ID).is_some() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }

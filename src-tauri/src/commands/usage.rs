@@ -69,16 +69,18 @@ pub async fn get_usage_trends(
     app_type: Option<String>,
     provider_name: Option<String>,
     model: Option<String>,
+    compact: Option<bool>,
 ) -> Result<Vec<DailyStats>, AppError> {
     let start_date = clamp_timestamp(start_date);
     let end_date = clamp_timestamp(end_date);
     run_db_query(&state, move |db| {
-        db.get_daily_trends(
+        db.get_usage_trends(
             start_date,
             end_date,
             app_type.as_deref(),
             provider_name.as_deref(),
             model.as_deref(),
+            compact.unwrap_or(false),
         )
     })
     .await
@@ -154,6 +156,14 @@ pub async fn get_request_logs(
         db.get_request_logs(&filters, page, page_size)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn get_recent_requests(
+    state: State<'_, AppState>,
+    filters: LogFilters,
+) -> Result<Vec<RequestLogDetail>, AppError> {
+    run_db_query(&state, move |db| db.get_recent_requests(&filters)).await
 }
 
 #[tauri::command]

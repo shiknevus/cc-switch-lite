@@ -223,6 +223,7 @@ export function useUsageSummaryByApp(
         filters?.model,
       );
     },
+    enabled: options?.enabled ?? true,
     placeholderData: keepPreviousData,
     refetchInterval: options?.refetchInterval ?? DEFAULT_REFETCH_INTERVAL_MS,
     refetchIntervalInBackground: options?.refetchIntervalInBackground ?? false,
@@ -232,17 +233,14 @@ export function useUsageSummaryByApp(
 export function useUsageTrends(
   range: UsageRangeSelection,
   filters?: UsageScopeFilters,
-  options?: UsageQueryOptions,
+  options?: UsageQueryOptions & { compact?: boolean },
 ) {
   const effective = normalizeScopeFilters(filters);
+  const key = usageKeys.trends(
+    range.preset, range.customStartDate, range.customEndDate, effective, range.liveEndTime,
+  );
   return useQuery({
-    queryKey: usageKeys.trends(
-      range.preset,
-      range.customStartDate,
-      range.customEndDate,
-      effective,
-      range.liveEndTime,
-    ),
+    queryKey: options?.compact ? [...key, "compact"] : key,
     queryFn: () => {
       const { startDate, endDate } = resolveUsageRange(range);
       return usageApi.getUsageTrends(
@@ -251,6 +249,7 @@ export function useUsageTrends(
         effective.appType,
         effective.providerName,
         effective.model,
+        options?.compact,
       );
     },
     enabled: options?.enabled ?? true,
@@ -367,6 +366,19 @@ export function useRequestLogs({
     placeholderData: keepPreviousData,
     refetchInterval: options?.refetchInterval ?? DEFAULT_REFETCH_INTERVAL_MS, // 每30秒自动刷新
     refetchIntervalInBackground: options?.refetchIntervalInBackground ?? false,
+  });
+}
+
+export function useRecentRequests(
+  range: UsageRangeSelection,
+  appType: string | undefined,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey: [...usageKeys.all, "recent-requests", range, appType ?? null],
+    queryFn: () => usageApi.getRecentRequests({ ...resolveUsageRange(range), appType }),
+    enabled,
+    refetchInterval: enabled ? DEFAULT_REFETCH_INTERVAL_MS : false,
   });
 }
 

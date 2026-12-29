@@ -5,7 +5,7 @@
 
 use tauri::menu::{Menu, MenuBuilder, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WebviewWindowBuilder};
 
 use crate::store::AppState;
 
@@ -118,21 +118,55 @@ fn tray_icon(app: &AppHandle) -> Option<(tauri::image::Image<'static>, bool)> {
         .map(|icon| (icon.clone().to_owned(), false))
 }
 
-/// 显示并聚焦主窗口。关到托盘时窗口只是 hide，这里把它恢复出来。
+/// 静默启动、退到托盘后都可以从同一份配置重建窗口。Windows 上不能在
+/// 托盘 / 窗口消息回调中同步创建 WebView；并发唤回也只能建一个。
 pub fn show_main_window(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else {
-        log::warn!("唤回主窗口失败：找不到 label=main 的窗口");
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static OPENING: AtomicBool = AtomicBool::new(false);
+    if OPENING.swap(true, Ordering::AcqRel) {
         return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = open_main_window(&app) {
+            log::error!("唤回主窗口失败: {error}");
+        }
+        OPENING.store(false, Ordering::Release);
+    });
+}
+
+fn open_main_window(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let window = match app.get_webview_window("main") {
+        Some(window) => window,
+        None => {
+            let config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .ok_or("缺少主窗口配置")?;
+            WebviewWindowBuilder::from_config(app, config)?.build()?
+        }
     };
     #[cfg(target_os = "windows")]
-    {
-        // hide 到托盘时设过 skip_taskbar，只 show 不会把它改回来，
-        // 否则窗口可见但不在任务栏，最小化后就找不到了。
-        let _ = window.set_skip_taskbar(false);
-    }
+    let _ = window.set_skip_taskbar(false);
     let _ = window.unminimize();
-    let _ = window.show();
+    window.show()?;
     let _ = window.set_focus();
+    let _ = window.emit_to("main", "main-window-parked", false);
+    log::info!("主窗口已显示");
+    Ok(())
+}
+
+/// 只允许主界面释放自己。重新显示过的窗口不能被上一次关闭的计时器销毁。
+#[tauri::command]
+pub fn release_hidden_main(window: WebviewWindow) -> Result<(), String> {
+    if window.label() == "main" && !window.is_visible().map_err(|err| err.to_string())? {
+        window.destroy().map_err(|err| err.to_string())?;
+        log::info!("已释放托盘中的主界面");
+    }
+    Ok(())
 }
 
 fn handle_menu_event(app: &AppHandle, id: &str) {
@@ -141,7 +175,9 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         MENU_TOGGLE_FLOAT_BAR => {
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = crate::float_bar::toggle_float_bar(app_handle, None).await;
+                if let Err(error) = crate::float_bar::toggle_float_bar(app_handle, None).await {
+                    log::warn!("切换悬浮条失败: {error}");
+                }
             });
         }
         MENU_SYNC_NOW => {

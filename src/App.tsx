@@ -1,10 +1,12 @@
-import { emit, emitTo, listen } from "@tauri-apps/api/event";
+import { emit, emitTo } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { focusManager } from "@tanstack/react-query";
 import { UsageDashboard } from "@/components/usage/UsageDashboard";
-import { FloatBar } from "@/components/float-bar/FloatBar";
+import { ThemeProvider, useTheme } from "@/components/theme-provider";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { Toaster } from "@/components/ui/sonner";
 import { useSettings } from "@/hooks/useSettings";
 import { Button } from "@/components/ui/button";
 import { Monitor, Moon, Sun, Globe, PanelTop } from "lucide-react";
@@ -14,90 +16,55 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { useTheme } from "@/components/theme-provider";
 import { syncLanguageFromSettings } from "@/i18n";
 import { settingsApi } from "@/lib/api/settings";
 import { toast } from "@/lib/toast";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { WindowControlsContext } from "@/components/shell/AppPageHeader";
 import { WindowControls } from "@/components/shell/WindowControls";
-import { syncModelsDevPricingOnStartup } from "@/lib/modelsDevAutoSync";
+import { queryClient, settingsKeys } from "@/lib/query";
+import { useTauriEvent } from "@/hooks/useTauriEvent";
+import { hasUnsavedChanges } from "@/lib/unsavedChanges";
 
 export default function App() {
+  return (
+    <ThemeProvider defaultTheme="system" storageKey="cc-switch-lite-theme">
+      <TooltipProvider delayDuration={0} skipDelayDuration={0}>
+        <Dashboard />
+      </TooltipProvider>
+      <Toaster />
+    </ThemeProvider>
+  );
+}
+
+function Dashboard() {
   const { t, i18n } = useTranslation();
   const { theme, setTheme } = useTheme();
   const { settings, autoSaveSettings } = useSettings();
 
-  const [isFloatWindow, setIsFloatWindow] = useState(() => {
-    try {
-      return getCurrentWindow().label === "float_bar";
-    } catch {
-      return false;
-    }
+  useTauriEvent("float-bar-status-changed", () => {
+    void queryClient.invalidateQueries({ queryKey: settingsKeys.all });
   });
 
+  const [parked, setParked] = useState(false);
+  useTauriEvent<boolean>("main-window-parked", (hidden) => {
+    focusManager.setFocused(hidden ? false : undefined);
+    setParked(hidden);
+    if (!hidden) void queryClient.invalidateQueries({ queryKey: settingsKeys.all });
+  });
+
+  // Keep quick reopen instant. Never discard a draft or interrupt an open dialog.
   useEffect(() => {
-    try {
-      const win = getCurrentWindow();
-      if (win.label === "float_bar") {
-        setIsFloatWindow(true);
-        document.documentElement.classList.add("float-window");
-        document.body.classList.add("float-window");
-        void win.setShadow(false).catch((error) => {
-          console.debug("Failed to disable float bar shadow:", error);
-        });
-        return;
-      }
-    } catch (e) {
-      console.debug("Float window detection error", e);
-    }
-
-    void getCurrentWindow().setDecorations(false).catch((error) => {
-      console.debug("Failed to hide the native title bar:", error);
-    });
-
-    // 静默启动（开机自启 + 设置里开了静默）时不要主动 show：窗口要一直留在托盘
-    void invoke<boolean>("is_silent_startup")
-      .then((silent) => {
-        if (silent) return;
-        const win = getCurrentWindow();
-        return win.show().then(() => win.setFocus());
-      })
-      .catch((error) => {
-        console.debug("Failed to show the main window:", error);
+    if (!parked) return;
+    const timer = window.setTimeout(() => {
+      if (hasUnsavedChanges() || queryClient.isMutating() ||
+          document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      void invoke("release_hidden_main").catch((error) => {
+        console.debug("Could not release hidden dashboard", error);
       });
-
-    // 启动时在后台触发一次 models.dev 自动同步检查（若设置开启且超过6小时）
-    void syncModelsDevPricingOnStartup().catch((error) => {
-      console.debug("Failed to auto-sync models.dev pricing on startup:", error);
-    });
-  }, []);
-
-  useEffect(() => {
-    if (settings?.language) {
-      syncLanguageFromSettings(settings.language);
-      if (i18n.language !== settings.language) {
-        void i18n.changeLanguage(settings.language);
-      }
-    }
-  }, [settings?.language, i18n]);
-
-  // 监听全通道语言变更事件（来自托盘、Rust 广播或其它窗口）
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    void listen<{ language: string }>("app-language-changed", (event) => {
-      const nextLang = event.payload?.language;
-      if (nextLang && nextLang !== i18n.language) {
-        syncLanguageFromSettings(nextLang);
-        void i18n.changeLanguage(nextLang);
-      }
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
-  }, [i18n]);
+    }, 15_000);
+    return () => window.clearTimeout(timer);
+  }, [parked]);
 
   // 只在后端设置变化时套用主题
   useEffect(() => {
@@ -111,15 +78,6 @@ export default function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings?.theme]);
-
-  // 如果当前是桌面悬浮条独立窗口，直接渲染纯净透明悬浮条组件
-  if (isFloatWindow) {
-    return (
-      <div className="w-screen h-screen bg-transparent overflow-visible select-none">
-        <FloatBar />
-      </div>
-    );
-  }
 
   const applyAutoLaunch = async (enabled: boolean, silent: boolean) => {
     const previousEnabled = settings?.launchOnStartup ?? false;
@@ -168,8 +126,7 @@ export default function App() {
 
   const toggleFloatBar = async () => {
     try {
-      const next = await invoke<boolean>("toggle_float_bar");
-      void autoSaveSettings({ floatBarEnabled: next });
+      await invoke<boolean>("toggle_float_bar");
     } catch (e) {
       console.debug("Toggle float bar error:", e);
     }
@@ -284,10 +241,11 @@ export default function App() {
             onFloatBarEnabledChange={async (next) => {
               try {
                 await invoke("toggle_float_bar", { enabled: next });
-              } catch (e) {
-                console.debug("Float bar toggle error:", e);
+                return true;
+              } catch (error) {
+                console.debug("Float bar toggle error:", error);
+                return false;
               }
-              return autoSaveSettings({ floatBarEnabled: next });
             }}
             floatBarAutoHide={settings?.floatBarAutoHide ?? true}
             onFloatBarAutoHideChange={async (next) => {
@@ -296,8 +254,10 @@ export default function App() {
               return saved;
             }}
             usageDisplay={settings?.usageDisplay}
-            onUsageDisplayChange={(usageDisplay) => {
-              return autoSaveSettings({ usageDisplay });
+            onUsageDisplayChange={async (usageDisplay) => {
+              const saved = await autoSaveSettings({ usageDisplay });
+              if (saved) void emitTo("float_bar", "float-bar-settings-changed");
+              return saved;
             }}
             headerExtraActions={extraActions}
           />

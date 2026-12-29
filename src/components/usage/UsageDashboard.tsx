@@ -495,7 +495,7 @@ export function UsageDashboard({
 
   // 筛选下拉的选项池：供应商列表只跟应用/时间范围走（不受自身选中值影响），
   // 模型列表随所选供应商级联。所有查询（含子组件）都不轮询：会话用量由
-  // useUsageAutoRefresh 按间隔导入，导入或路由写入后由 useUsageEventBridge 刷新。
+  // 后端统一按间隔导入，导入或路由写入后由 useUsageEventBridge 刷新。
   const refetch = {
     refetchInterval: false as const,
   };
@@ -859,7 +859,7 @@ export function UsageDashboard({
             providerName={providerName}
             model={model}
             statusCode={statusCode}
-            refreshIntervalMs={refreshIntervalMs}
+            refreshIntervalMs={0}
             onOpenDetail={setDetailRequestId}
             columns={logColumns}
             pageSize={Number(pageSize)}
@@ -873,7 +873,7 @@ export function UsageDashboard({
             appType={appType}
             providerName={providerName}
             model={model}
-            refreshIntervalMs={refreshIntervalMs}
+            refreshIntervalMs={0}
           />
         )}
         {tab === "models" && (
@@ -882,7 +882,7 @@ export function UsageDashboard({
             appType={appType}
             providerName={providerName}
             model={model}
-            refreshIntervalMs={refreshIntervalMs}
+            refreshIntervalMs={0}
           />
         )}
         {tab === "settings" && (
@@ -983,7 +983,7 @@ export function UsageDashboard({
           appType={scopedAppType}
           providerName={providerName}
           model={model}
-          refreshIntervalMs={refreshIntervalMs}
+          refreshIntervalMs={0}
           compact={compact}
         />
 
@@ -995,7 +995,7 @@ export function UsageDashboard({
             appType={appType}
             providerName={providerName}
             model={model}
-            refreshIntervalMs={refreshIntervalMs}
+            refreshIntervalMs={0}
           />
         ) : (
           <UsageTrendChart
@@ -1004,7 +1004,7 @@ export function UsageDashboard({
             appType={appType}
             providerName={providerName}
             model={model}
-            refreshIntervalMs={refreshIntervalMs}
+            refreshIntervalMs={0}
           />
         )}
 

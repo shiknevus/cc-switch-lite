@@ -215,8 +215,8 @@ pub fn sync_all_unlocked(db: &Database) -> SessionSyncResult {
         ),
     ];
     let result = run_sync_steps(db, steps);
-    notify_sync_result(&result);
     record_sync_completed(chrono::Utc::now().timestamp_millis());
+    notify_sync_result(&result);
     result
 }
 
@@ -261,6 +261,7 @@ fn run_sync_steps(db: &Database, steps: &[SyncStep]) -> SessionSyncResult {
 }
 
 pub(crate) fn notify_sync_result(result: &SessionSyncResult) {
+    crate::usage_events::notify_sync_finished(result.imported, result.errors.len());
     if result.imported > 0 {
         crate::usage_events::notify_log_recorded();
     }

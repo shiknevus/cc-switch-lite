@@ -91,6 +91,59 @@ fn test_effective_filter_keeps_legacy_null_data_source_proxy_rows() -> Result<()
     Ok(())
 }
 
+#[test]
+fn recent_requests_are_bounded_filtered_and_stable_with_same_second_rows() -> Result<(), AppError> {
+    let db = Database::memory()?;
+    {
+        let conn = lock_conn!(db.conn);
+        for i in 0..9 {
+            let app = if i == 7 { "codex" } else { "claude" };
+            insert_usage_log(
+                &conn,
+                &format!("r{i}"),
+                app,
+                "test",
+                "model",
+                "proxy",
+                100 + i / 2,
+                10,
+                2,
+                0,
+                0,
+                200,
+                "0.01",
+            )?;
+        }
+    }
+    let filters = LogFilters {
+        app_type: Some("claude".into()),
+        start_date: Some(100),
+        end_date: Some(103),
+        ..LogFilters::default()
+    };
+    let recent = db.get_recent_requests(&filters)?;
+    assert_eq!(
+        recent
+            .iter()
+            .map(|r| r.request_id.as_str())
+            .collect::<Vec<_>>(),
+        ["r6", "r5", "r4", "r3", "r2"]
+    );
+    assert!(lock_conn!(db.log_count_cache).is_none());
+    let page = db.get_request_logs(&filters, 0, 5)?;
+    assert_eq!(page.total, 7);
+    assert_eq!(
+        serde_json::to_value(recent).unwrap(),
+        serde_json::to_value(page.data).unwrap()
+    );
+    let empty = LogFilters {
+        start_date: Some(105),
+        ..LogFilters::default()
+    };
+    assert!(db.get_recent_requests(&empty)?.is_empty());
+    Ok(())
+}
+
 /// 日志总数缓存：没有写入时复用；插入、删除或结束时间推后有新行时都要重数。
 #[test]
 fn test_request_log_total_cache_invalidates_on_writes() -> Result<(), AppError> {
@@ -3632,6 +3685,65 @@ fn test_get_provider_stats_excludes_partial_rollup_boundary_days() -> Result<(),
     assert_eq!(stats[0].cacheable_input_tokens, 800);
     assert_eq!(stats[0].cache_read_tokens, 0);
 
+    Ok(())
+}
+
+#[test]
+fn float_trend_limits_samples_and_keeps_exact_session_boundaries() -> Result<(), AppError> {
+    let db = Database::memory()?;
+    let start = local_ts(2026, 6, 15, 10, 0, 0);
+    {
+        let conn = lock_conn!(db.conn);
+        for (id, app, offset) in [
+            ("before", "claude", -1),
+            ("start", "claude", 0),
+            ("other", "codex", 0),
+            ("end", "claude", 60),
+            ("outside", "claude", 61),
+        ] {
+            insert_usage_log(
+                &conn,
+                id,
+                app,
+                "p1",
+                "example",
+                "proxy",
+                start + offset,
+                10,
+                20,
+                30,
+                40,
+                200,
+                "0.25",
+            )?;
+        }
+    }
+    let fetch = |duration: i64| {
+        db.get_usage_trends(
+            Some(start),
+            Some(start + duration),
+            Some("claude"),
+            None,
+            None,
+            true,
+        )
+    };
+    assert!(fetch(-1)?.is_empty());
+    let reset = fetch(0)?;
+    assert_eq!(reset.len(), 1);
+    assert_eq!(reset[0].request_count, 1);
+    let minute = fetch(60)?;
+    assert_eq!(minute.len(), 60);
+    assert_eq!(minute[0].request_count, 1);
+    assert_eq!(minute[59].request_count, 1);
+    assert_eq!(minute.iter().map(|row| row.request_count).sum::<u64>(), 2);
+    let day = fetch(86400)?;
+    assert_eq!(day.len(), 96);
+    assert_eq!(day[0].total_cost, "0.750000");
+    assert_eq!(
+        day[0].total_cache_creation_tokens + day[0].total_cache_read_tokens,
+        210
+    );
     Ok(())
 }
 

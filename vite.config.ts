@@ -14,18 +14,10 @@ export default defineConfig({
         main: path.resolve(__dirname, "src/index.html"),
       },
       output: {
-        manualChunks: {
-          recharts: ["recharts"],
-          radix: [
-            "@radix-ui/react-dialog",
-            "@radix-ui/react-dropdown-menu",
-            "@radix-ui/react-label",
-            "@radix-ui/react-popover",
-            "@radix-ui/react-select",
-            "@radix-ui/react-slot",
-            "@radix-ui/react-switch",
-            "@radix-ui/react-tooltip",
-          ],
+        onlyExplicitManualChunks: true,
+        manualChunks(id) {
+          if (id.includes("/node_modules/recharts/")) return "recharts";
+          if (id.includes("/node_modules/@radix-ui/")) return "radix";
         },
       },
     },

@@ -1,10 +1,12 @@
 //! 桌面悬浮顶栏/侧栏管理模块
 //!
 //! 负责 float_bar 独立窗口的生命周期、位置计算、贴边隐藏与悬停展开控制。
-//! 默认贴顶居中常驻，未激活时仅露出一小条微光胶囊，鼠标悬停时平滑伸展为单行用量条。
+//! 默认贴顶居中常驻，未激活时仅露出一小条微光胶囊，鼠标悬停时伸展为用量条，点选指标后向下展开明细。
 
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewWindow};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewWindow, WebviewWindowBuilder,
+};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -21,6 +23,7 @@ pub const FLOAT_BAR_WIDTH_EXPANDED: f64 = 720.0;
 pub const FLOAT_BAR_WIDTH_COLLAPSED: f64 = 92.0;
 pub const FLOAT_BAR_HEIGHT_EXPANDED: f64 = 46.0;
 pub const FLOAT_BAR_HEIGHT_COLLAPSED: f64 = 3.0;
+const FLOAT_BAR_HEIGHT_MINI: f64 = 26.0;
 
 // Keep the grip's anchor separate from the expanded window's clamped left edge.
 #[derive(Default)]
@@ -29,6 +32,7 @@ struct BarPlacement {
     last_left: Option<f64>,
 }
 
+static VISIBILITY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static PLACEMENT: Mutex<BarPlacement> = Mutex::new(BarPlacement {
     anchor: None,
     last_left: None,
@@ -94,23 +98,35 @@ unsafe extern "system" fn float_bar_subclass_proc(
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
+// 收起时只有迷你条提供实测宽度。指示条仍然只占 92 × 3，避免挡住后面的窗口。
+fn float_bar_size(
+    expanded: bool,
+    custom_width: Option<f64>,
+    custom_height: Option<f64>,
+) -> (f64, f64) {
+    let measured = custom_width.filter(|w| w.is_finite() && *w > 0.0);
+    match (expanded, measured) {
+        (true, width) => (
+            width.unwrap_or(FLOAT_BAR_WIDTH_EXPANDED),
+            custom_height
+                .filter(|h| h.is_finite())
+                .unwrap_or(FLOAT_BAR_HEIGHT_EXPANDED)
+                .clamp(FLOAT_BAR_HEIGHT_EXPANDED, 240.0),
+        ),
+        (false, Some(width)) => (width, FLOAT_BAR_HEIGHT_MINI),
+        (false, None) => (FLOAT_BAR_WIDTH_COLLAPSED, FLOAT_BAR_HEIGHT_COLLAPSED),
+    }
+}
+
 /// 将悬浮条对齐并根据展开状态调整窗口大小与屏幕位置
 pub fn align_float_bar_to_screen(
     window: &WebviewWindow,
     position_mode: &str,
     expanded: bool,
     custom_width: Option<f64>,
+    custom_height: Option<f64>,
 ) {
-    let width = if expanded {
-        custom_width.unwrap_or(FLOAT_BAR_WIDTH_EXPANDED)
-    } else {
-        FLOAT_BAR_WIDTH_COLLAPSED
-    };
-    let height = if expanded {
-        FLOAT_BAR_HEIGHT_EXPANDED
-    } else {
-        FLOAT_BAR_HEIGHT_COLLAPSED
-    };
+    let (width, height) = float_bar_size(expanded, custom_width, custom_height);
 
     let restored = {
         let position = PLACEMENT.lock().unwrap();
@@ -138,6 +154,7 @@ pub fn align_float_bar_to_screen(
     let area = monitor.work_area();
     let available = f64::from(area.size.width) / scale;
     let width = width.min(available);
+    let height = height.min(f64::from(area.size.height) / scale);
     let current = window
         .outer_position()
         .ok()
@@ -172,19 +189,25 @@ pub fn setup_float_bar(app: &AppHandle) {
     #[cfg(target_os = "windows")]
     {
         *APP_HANDLE.lock().unwrap() = Some(app.clone());
-        if let Ok(raw_hwnd) = window.hwnd() {
-            let hwnd: HWND = raw_hwnd.0 as _;
-            unsafe {
-                SetWindowSubclass(
-                    hwnd,
-                    Some(float_bar_subclass_proc),
-                    FLOAT_BAR_SUBCLASS_ID,
-                    0,
-                );
+        // SetWindowSubclass must run on the HWND's owning thread, including
+        // when this window was rebuilt from an async tray action.
+        let target = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Ok(raw_hwnd) = target.hwnd() {
+                let hwnd: HWND = raw_hwnd.0 as _;
+                unsafe {
+                    SetWindowSubclass(
+                        hwnd,
+                        Some(float_bar_subclass_proc),
+                        FLOAT_BAR_SUBCLASS_ID,
+                        0,
+                    );
+                }
             }
-        }
+        });
     }
 
+    *PLACEMENT.lock().unwrap() = BarPlacement::default();
     if let Some(state) = app.try_state::<AppState>() {
         if let Ok(Some(saved)) = state.db.get_setting("float_bar_center_x") {
             if let Ok(x) = saved.parse::<f64>() {
@@ -206,7 +229,7 @@ pub fn setup_float_bar(app: &AppHandle) {
         .unwrap_or((true, false, "top_center".to_string()));
 
     // 默认开机及启动时悬浮条就生效并精确定位大小
-    align_float_bar_to_screen(&window, &position, pinned, None);
+    align_float_bar_to_screen(&window, &position, pinned, None, None);
 
     if enabled {
         let _ = window.show();
@@ -225,6 +248,7 @@ pub async fn set_float_bar_expanded(
     expanded: bool,
     pinned: Option<bool>,
     custom_width: Option<f64>,
+    custom_height: Option<f64>,
 ) -> Result<(), String> {
     let Some(window) = app.get_webview_window(FLOAT_BAR_LABEL) else {
         return Err("float_bar window not found".to_string());
@@ -238,11 +262,22 @@ pub async fn set_float_bar_expanded(
 
     let is_pinned = pinned.unwrap_or(db_pinned);
     let is_expanded = is_pinned || expanded;
-    align_float_bar_to_screen(&window, &position, is_expanded, custom_width);
+    let previous_anchor = PLACEMENT.lock().unwrap().anchor;
+    align_float_bar_to_screen(&window, &position, is_expanded, custom_width, custom_height);
     let _ = window.set_always_on_top(true);
+
+    static FIRST_LAYOUT: std::sync::Once = std::sync::Once::new();
+    FIRST_LAYOUT.call_once(|| {
+        if let Ok(size) = window.inner_size() {
+            log::info!("悬浮条前端已就绪，窗口尺寸 {}×{}", size.width, size.height);
+        }
+    });
 
     // 持久化保存当前中心点 X 坐标
     let center_x_opt = PLACEMENT.lock().unwrap().anchor;
+    if center_x_opt == previous_anchor {
+        return Ok(());
+    }
     if let (Some(center_x), Some(state)) = (center_x_opt, app.try_state::<AppState>()) {
         let db = state.db.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -258,36 +293,61 @@ pub async fn set_float_bar_expanded(
 /// 切换悬浮条可见性
 #[tauri::command]
 pub async fn toggle_float_bar(app: AppHandle, enabled: Option<bool>) -> Result<bool, String> {
-    let Some(window) = app.get_webview_window(FLOAT_BAR_LABEL) else {
-        return Err("float_bar window not found".to_string());
-    };
-
+    let _guard = VISIBILITY.lock().await;
     let db = &app.state::<AppState>().db;
-    let mut current_settings = settings::get_settings_from_db(db).map_err(|e| e.to_string())?;
-    let new_enabled = enabled.unwrap_or(!current_settings.float_bar_enabled);
-    current_settings.float_bar_enabled = new_enabled;
+    let previous = settings::get_settings_from_db(db)
+        .map_err(|e| e.to_string())?
+        .float_bar_enabled;
+    let new_enabled = enabled.unwrap_or(!previous);
+    db.set_setting("float_bar_enabled", &new_enabled.to_string())
+        .map_err(|e| e.to_string())?;
 
-    if let Err(e) = settings::save_settings_to_db(db, &current_settings) {
-        log::warn!("保存悬浮条状态失败: {e}");
+    let result = match app.get_webview_window(FLOAT_BAR_LABEL) {
+        Some(window) if new_enabled => window.show().map_err(|e| e.to_string()),
+        Some(window) => window.hide().map_err(|e| e.to_string()),
+        None if new_enabled => {
+            let config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == FLOAT_BAR_LABEL);
+            config
+                .ok_or_else(|| "缺少悬浮条配置".to_string())
+                .and_then(|config| {
+                    WebviewWindowBuilder::from_config(&app, config)
+                        .and_then(|builder| builder.build())
+                        .map_err(|e| e.to_string())?;
+                    setup_float_bar(&app);
+                    Ok(())
+                })
+        }
+        None => Ok(()),
+    };
+    if let Err(error) = result {
+        let _ = db.set_setting("float_bar_enabled", &previous.to_string());
+        return Err(error);
     }
-
-    if new_enabled {
-        align_float_bar_to_screen(
-            &window,
-            &current_settings.float_bar_position,
-            current_settings.float_bar_pinned,
-            None,
-        );
-        let _ = window.show();
-        let _ = window.set_shadow(false);
-        let _ = window.set_always_on_top(true);
-        let _ = window.set_skip_taskbar(true);
-    } else {
-        let _ = window.hide();
-    }
-
     let _ = app.emit("float-bar-status-changed", new_enabled);
     Ok(new_enabled)
+}
+
+/// The startup pricing check is complete and the user has disabled the bar.
+/// Re-check under the toggle lock so a quick reopen always wins.
+#[tauri::command]
+pub async fn release_hidden_float(window: WebviewWindow) -> Result<(), String> {
+    let _guard = VISIBILITY.lock().await;
+    if window.label() == FLOAT_BAR_LABEL && !window.is_visible().map_err(|e| e.to_string())? {
+        let db = &window.state::<AppState>().db;
+        if !settings::get_settings_from_db(db)
+            .map_err(|e| e.to_string())?
+            .float_bar_enabled
+        {
+            window.destroy().map_err(|e| e.to_string())?;
+            log::info!("已释放关闭的悬浮条");
+        }
+    }
+    Ok(())
 }
 
 /// 重新校准悬浮条位置（居中 / 靠右 / 靠左）
@@ -306,7 +366,7 @@ pub async fn reposition_float_bar(app: AppHandle, position: Option<String>) -> R
         .unwrap_or(false);
 
     let pos = position.unwrap_or_else(|| "top_center".to_string());
-    align_float_bar_to_screen(&window, &pos, pinned, None);
+    align_float_bar_to_screen(&window, &pos, pinned, None, None);
     Ok(())
 }
 
@@ -320,6 +380,29 @@ pub async fn open_main_window_from_float(app: AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_hit_area_follows_the_grip_or_the_measured_mini_bar() {
+        assert_eq!(float_bar_size(false, None, Some(145.0)), (92.0, 3.0));
+        assert_eq!(
+            float_bar_size(false, Some(191.0), Some(145.0)),
+            (191.0, 26.0)
+        );
+        assert_eq!(float_bar_size(false, Some(0.0), None), (92.0, 3.0));
+        assert_eq!(float_bar_size(true, Some(840.0), None), (840.0, 46.0));
+        assert_eq!(float_bar_size(true, None, None), (720.0, 46.0));
+    }
+
+    #[test]
+    fn expanded_panel_does_not_leave_an_unbounded_hit_area() {
+        assert_eq!(
+            float_bar_size(true, Some(840.0), Some(145.0)),
+            (840.0, 145.0)
+        );
+        assert_eq!(float_bar_size(true, None, Some(4000.0)).1, 240.0);
+        assert_eq!(float_bar_size(true, None, Some(f64::NAN)).1, 46.0);
+        assert_eq!(float_bar_size(true, None, Some(0.0)).1, 46.0);
+    }
 
     #[test]
     fn first_layout_ignores_the_os_window_position() {

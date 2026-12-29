@@ -4,9 +4,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  ChevronDown,
+  Check,
+  CircleAlert,
   Coins,
+  Copy,
   Cpu,
-  Layers,
+  Ellipsis,
+  EyeOff,
+  History,
+  Minimize2,
   SlidersHorizontal,
   Pin,
   PinOff,
@@ -15,51 +22,90 @@ import {
 } from "lucide-react";
 import { useSettings } from "@/hooks/useSettings";
 import { useMoneyFormat } from "@/hooks/useMoneyFormat";
-import { useUsageEventBridge } from "@/hooks/useUsageEventBridge";
-import { useUsageSummary, useUsageSummaryByApp } from "@/lib/query/usage";
+import { useRememberedChoice } from "@/components/usage/rememberedChoice";
+import { useRecentRequests, useUsageSummaryByApp } from "@/lib/query/usage";
 import { queryClient, settingsKeys } from "@/lib/query";
-import { formatTokensCompact } from "@/components/usage/format";
-import { APP_DISPLAY_NAME, AppGlyph } from "@/components/shell/AppGlyph";
+import { fmtInt, formatHitRatePercent, formatTokensCompact, getLocaleFromLanguage } from "@/components/usage/format";
+import { pickSummary } from "@/components/usage/usageSummary";
+import { AppGlyph } from "@/components/shell/AppGlyph";
 import type { AppId } from "@/types";
-import type { UsageRangeSelection } from "@/types/usage";
+import { appName, RecentReadings, UsageReadings, useRequestReading } from "./Readings";
+import { Trend } from "./Trend";
+import { FLOAT_RANGES, useFloatRange } from "./useFloatRange";
+import { useFloatSignal } from "./useFloatSignal";
 import { usageApi } from "@/lib/api/usage";
 import "./FloatBar.css";
 
 const OPEN_DELAY = 60;
 const CLOSE_DELAY = 320;
+const SHRINK_GRACE = 1_500;
 const CLOSE_DURATION = 175;
 const WINDOW_MARGIN = 7;
-const TOOLS_AND_PADDING = 150;
-const PAGE_CONTROL_WIDTH = 55;
 const ROW_HEIGHT = 28;
-type RangeMode = "all" | "today" | "session";
+const PANEL_TOP = 45;
+type PanelKind = "cost" | "tokens" | "summary" | "recent";
+type Panel = { kind: PanelKind; appType?: string };
 
-function Reading({
-  icon, value, unit, title,
+function ActionButton({
+  icon, title, errorTitle, disabled, action, tabIndex, caption,
 }: {
   icon: React.ReactNode;
-  value: string;
-  unit?: string;
+  caption?: string;
   title: string;
+  errorTitle: string;
+  disabled?: boolean;
+  action: () => Promise<{ message: string; warning?: boolean }>;
+  tabIndex: number;
 }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ message: string; warning?: boolean }>();
+  useEffect(() => {
+    if (!result) return;
+    const timer = window.setTimeout(() => setResult(undefined), 3000);
+    return () => window.clearTimeout(timer);
+  }, [result]);
+
+  const run = async () => {
+    setResult(undefined);
+    setBusy(true);
+    try {
+      setResult(await action());
+    } catch {
+      setResult({ message: errorTitle, warning: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
-    <div className="island-reading" data-tauri-drag-region title={title}>
-      {icon}
-      <span className="island-value">
-        {value}
-        {unit && <small>{unit}</small>}
-      </span>
-    </div>
+    <button
+      type="button"
+      role={caption ? "menuitem" : undefined}
+      tabIndex={tabIndex}
+      title={result?.message ?? title}
+      aria-label={title}
+      aria-busy={busy}
+      onClick={run}
+      disabled={disabled || busy}
+    >
+      {busy ? <RefreshCw className="animate-spin" /> : !result ? icon :
+        result.warning ? <CircleAlert color="#fbbf24" /> : <Check color="#4ade80" />}
+      {caption && <span>{caption}</span>}
+      <span className="sr-only" role="status">{result?.message}</span>
+    </button>
   );
 }
 
 export function FloatBar() {
   const { t, i18n } = useTranslation();
   const { settings, autoSaveSettings } = useSettings();
-  const { money } = useMoneyFormat();
-  useUsageEventBridge();
+  const { money, moneyTitle, currency } = useMoneyFormat();
+  const { signal, counts, syncFailed } = useFloatSignal();
+  const { selected, range: activeRange, start, select, onWheel } = useFloatRange();
+  const rangeMode = selected.id;
+  const [idle, setIdle] = useRememberedChoice("cc_float_idle", ["mini", "grip"] as const, "grip");
+  const mini = idle === "mini";
 
-  // App owns language changes for both windows.
   const currentLang = i18n.language;
   const [visibilityRevision, refreshWindow] = React.useReducer((n: number) => n + 1, 0);
 
@@ -75,82 +121,95 @@ export function FloatBar() {
 
   const autoHide = settings?.floatBarAutoHide ?? true;
   const [expanded, setExpanded] = useState(false);
-  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const hoverTimer = useRef<number | undefined>(undefined);
-
-  // 统计范围模式：全部(all) / 今日(today) / 本次(session)
-  const [rangeMode, setRangeMode] = useState<RangeMode>(() => {
-    if (typeof window !== "undefined") {
-      try {
-        const stored = window.localStorage.getItem("cc_float_range_mode");
-        if (stored === "all" || stored === "today" || stored === "session") {
-          return stored;
-        }
-      } catch {}
+  const showBar = expanded || pinned || !autoHide;
+  const enabled = settings?.floatBarEnabled === true;
+  const active = enabled && (showBar || mini);
+  const panelOpen = enabled && showBar && !!panel;
+  const recentOpen = panel?.kind === "recent";
+  const [olderId, setOlderId] = useState<string>();
+  const appType = panel?.appType;
+  const menuVisible = enabled && showBar && moreOpen;
+  const closeView = React.useCallback(() => {
+    if (moreOpen) {
+      setMoreOpen(false);
+      moreButton.current?.focus({ preventScroll: true });
+    } else {
+      setPanel(null);
     }
-    return "today";
-  });
+  }, [moreOpen]);
 
-  // “本次”会话计数的起始时间（秒级 UNIX 时间戳），从选择的那一刻起算
-  const [sessionStartTime, setSessionStartTime] = useState<number>(() => {
-    if (typeof window !== "undefined") {
-      try {
-        const stored = window.sessionStorage.getItem("cc_float_session_start");
-        if (stored) {
-          const parsed = parseInt(stored, 10);
-          if (!isNaN(parsed) && parsed > 0) return parsed;
-        }
-      } catch {}
+  // A temporarily disabled action (e.g. Copy) can return focus to the WebView.
+  useEffect(() => {
+    if (!panelOpen && !menuVisible) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeView();
+    };
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, [panelOpen, menuVisible, closeView]);
+  const toggleView = (kind: PanelKind, scope = appType) => {
+    setMoreOpen(false);
+    setPanel(!moreOpen && panel?.kind === kind && scope === appType ? null : { kind, appType: scope });
+  };
+  useEffect(() => {
+    if (!showBar || !enabled) {
+      setPanel(null);
+      setMoreOpen(false);
     }
-    return Math.floor(Date.now() / 1000);
-  });
+  }, [showBar, enabled]);
 
-  // 格式化本次起始时刻（如 14:25:30）
-  const sessionStartTimeFormatted = useMemo(() => {
-    if (!sessionStartTime) return "";
-    const d = new Date(sessionStartTime * 1000);
-    const pad = (n: number) => n.toString().padStart(2, "0");
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  }, [sessionStartTime]);
+  useLayoutEffect(() => {
+    if (menuVisible) menuRef.current?.querySelector<HTMLButtonElement>("button:enabled")?.focus({ preventScroll: true });
+  }, [menuVisible]);
 
-  // 构造响应式统计范围
-  const activeRange = useMemo<UsageRangeSelection>(() => {
-    if (rangeMode === "all") {
-      return { preset: "all" };
-    }
-    if (rangeMode === "session") {
-      return {
-        preset: "custom",
-        customStartDate: sessionStartTime,
-        liveEndTime: true,
-      };
-    }
-    return { preset: "today" };
-  }, [rangeMode, sessionStartTime]);
-
-  // 选择统计范围模式（如果再次点击本次，重置起始时刻为当前并从 0 计数）
-  const handleSelectMode = (mode: RangeMode, e?: React.MouseEvent) => {
-    e?.stopPropagation();
-    if (mode === "session") {
-      const nowSec = Math.floor(Date.now() / 1000);
-      setSessionStartTime(nowSec);
-      try {
-        window.sessionStorage.setItem("cc_float_session_start", String(nowSec));
-      } catch {}
-    }
-    setRangeMode(mode);
-    try {
-      window.localStorage.setItem("cc_float_range_mode", mode);
-    } catch {}
+  const onMenuKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
+    const current = items.findIndex((button) => button === document.activeElement);
+    const step = event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 :
+      (current + step + items.length) % items.length;
+    items[next]?.focus({ preventScroll: true });
   };
 
-  const { data: summary } = useUsageSummary(activeRange);
-  const { data: appSummaries } = useUsageSummaryByApp(activeRange);
+  const recent = useRecentRequests(
+    activeRange, appType, recentOpen && panelOpen,
+  );
+  const logs = recent.data ?? [];
+  // Follow new imports at the head. When browsing back, keep the same request selected.
+  const index = olderId ? Math.max(0, logs.findIndex((log) => log.requestId === olderId)) : 0;
+  const request = useRequestReading(recentOpen && !recent.isError ? logs[index] : undefined);
+  useLayoutEffect(() => setOlderId(undefined), [activeRange, recentOpen, appType]);
+
+  const { data: appSummaries, isPlaceholderData, isPending, isError } =
+    useUsageSummaryByApp(activeRange, undefined, { enabled: active, refetchInterval: active ? 30_000 : false });
+  const summary = useMemo(
+    () => pickSummary(appSummaries ?? [], appType),
+    [appSummaries, appType],
+  );
+  const locale = getLocaleFromLanguage(currentLang);
+  // 切换时间范围时查询会短暂保留旧数据，不能按新范围展示或复制。
+  const placeholder = isPending || isPlaceholderData ? "…" : isError ? "—" : undefined;
 
   // 计算当前范围内的数值
   const totalCostNum = summary ? parseFloat(summary.totalCost) || 0 : 0;
   const totalTokensNum = summary?.realTotalTokens ?? 0;
   const totalReqsNum = summary?.totalRequests ?? 0;
+  const input = summary?.totalInputTokens ?? 0;
+  const output = summary?.totalOutputTokens ?? 0;
+  const read = summary?.totalCacheReadTokens ?? 0;
+  const write = summary?.totalCacheCreationTokens ?? 0;
+  const hitRate = summary && input + read + write > 0
+    ? formatHitRatePercent(summary.cacheHitRate) : "—";
+  const successRate = summary && totalReqsNum > 0
+    ? formatHitRatePercent(summary.successRate / 100) : "—";
 
   // 严格从左到右按花费金额降序排列（花费最高排在最左侧）
   const activeApps = useMemo(() => {
@@ -180,17 +239,35 @@ export function FloatBar() {
 
   // Measure the full row, even when the native window is only as wide as the grip.
   const capsuleRef = useRef<HTMLDivElement>(null);
+  const toolsRef = useRef<HTMLDivElement>(null);
+  const miniRef = useRef<HTMLDivElement>(null);
+  const [miniWidth, setMiniWidth] = useState(0);
+  const [toolsWidth, setToolsWidth] = useState(0);
   const [barWidth, setBarWidth] = useState(0);
+  const shrinkGraceUntil = useRef(0);
   const [availableWidth, setAvailableWidth] = useState(() => window.screen.availWidth);
 
   useLayoutEffect(() => {
     const row = capsuleRef.current;
-    if (!row) return;
-    const measure = () => setBarWidth(Math.ceil(row.getBoundingClientRect().width));
+    const tools = toolsRef.current;
+    const idleBar = miniRef.current;
+    if (!row || !tools || !idleBar) return;
+    let previousWidth = 0;
+    const measure = () => {
+      const width = Math.ceil(row.getBoundingClientRect().width);
+      // A shorter result can move the edge past a stationary pointer.
+      if (width < previousWidth) shrinkGraceUntil.current = performance.now() + SHRINK_GRACE;
+      previousWidth = width;
+      setBarWidth(width);
+      setToolsWidth(Math.ceil(tools.getBoundingClientRect().width));
+      setMiniWidth(Math.ceil(idleBar.getBoundingClientRect().width));
+    };
     const updateScreen = () => setAvailableWidth(window.screen.availWidth);
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(row);
+    observer.observe(tools);
+    observer.observe(idleBar);
     window.addEventListener("resize", updateScreen);
     return () => {
       observer.disconnect();
@@ -203,9 +280,13 @@ export function FloatBar() {
   const [metricsWidth, setMetricsWidth] = useState(0);
   const [pageCount, setPageCount] = useState(1);
   const [page, setPage] = useState(0);
-  const maxWidth = Math.max(400, availableWidth - 24 - 2 * WINDOW_MARGIN);
-  const paged = metricsWidth + TOOLS_AND_PADDING > maxWidth;
-  const rowLimit = maxWidth - TOOLS_AND_PADDING - (paged ? PAGE_CONTROL_WIDTH : 0);
+  const compact = availableWidth < 520;
+  const pageControlWidth = compact ? 42 : 55;
+  const maxWidth = availableWidth - (compact ? 0 : 24) - 2 * WINDOW_MARGIN;
+  const bodyPadding = compact ? 6 : 12;
+  const metricsLimit = maxWidth - 2 * bodyPadding - toolsWidth;
+  const paged = metricsWidth > metricsLimit;
+  const rowLimit = Math.max(1, metricsLimit - (paged ? pageControlWidth : 0));
   const currentPage = Math.min(page, pageCount - 1);
 
   useLayoutEffect(() => {
@@ -215,27 +296,40 @@ export function FloatBar() {
       const widths = Array.from(metrics.children, (el) => el.getBoundingClientRect().width);
       setMetricsWidth(Math.ceil(widths.reduce((sum, w) => sum + w, 0)));
       setPageCount(Math.max(1, Math.round(metrics.offsetHeight / ROW_HEIGHT)));
+      // Only visible buttons should receive keyboard focus.
+      for (const cell of metrics.children) {
+        if (cell instanceof HTMLElement) {
+          cell.inert = !showBar || cell.offsetTop !== currentPage * ROW_HEIGHT;
+        }
+      }
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(metrics);
     for (const cell of metrics.children) observer.observe(cell);
     return () => observer.disconnect();
-  }, [activeApps, rowLimit]);
+  }, [activeApps, rowLimit, showBar, currentPage, appType]);
 
-  useEffect(() => setPage(0), [rangeMode, pageCount]);
+  useLayoutEffect(() => setPage(0), [activeRange, pageCount]);
 
-  const showBar = expanded || pinned || !autoHide;
+  const trend = panel?.kind === "cost" || panel?.kind === "tokens";
+  const panelHeight = barWidth < (trend ? 460 : 600) ? 132 : 94;
+  const narrowMenu = barWidth < (isEn || isJa ? 580 : 470);
+  const menuHeight = narrowMenu ? 82 : 46;
+  const customHeight = menuVisible || panelOpen ?
+    PANEL_TOP + (menuVisible ? menuHeight : panelHeight) + WINDOW_MARGIN : undefined;
   const hasOpened = useRef(false);
   const settingsLoaded = settings !== null;
+  const customWidth = showBar ? barWidth + 2 * WINDOW_MARGIN : mini ? miniWidth : undefined;
 
   useEffect(() => {
-    if (!barWidth || !settingsLoaded) return;
+    if (!settingsLoaded || customWidth === 0) return;
     const resize = () => {
       void invoke("set_float_bar_expanded", {
         expanded: showBar,
         pinned,
-        customWidth: showBar ? barWidth + 2 * WINDOW_MARGIN : undefined,
+        customWidth,
+        customHeight,
       }).catch((err) => console.debug("Float bar resize failed", err));
     };
     // Keep the native surface until the closing animation reaches the grip.
@@ -249,14 +343,17 @@ export function FloatBar() {
       resize();
     }, CLOSE_DURATION);
     return () => window.clearTimeout(timer);
-  }, [barWidth, showBar, pinned, settingsLoaded, visibilityRevision]);
+  }, [customWidth, customHeight, showBar, pinned, settingsLoaded, visibilityRevision]);
 
   // The tray can reopen an existing window at the native default width.
   useEffect(() => {
     const status = listen<boolean>("float-bar-status-changed", ({ payload }) => {
       window.clearTimeout(hoverTimer.current);
       if (payload) refreshWindow();
-      else setExpanded(false);
+      else {
+        setExpanded(false);
+        setPanel(null);
+      }
       void queryClient.invalidateQueries({ queryKey: settingsKeys.all });
     });
     const preferences = listen("float-bar-settings-changed", () => {
@@ -280,12 +377,30 @@ export function FloatBar() {
     }
   };
 
-  const handleMouseLeave = () => {
-    window.clearTimeout(hoverTimer.current);
-    if (!pinned && autoHide) {
-      hoverTimer.current = window.setTimeout(() => setExpanded(false), CLOSE_DELAY);
-    }
-  };
+  // Escape can remove the hovered child and shrink the window in the same
+  // frame. The root still gets mouseleave, but React's delegated mouseout
+  // no longer has a mounted child to dispatch from.
+  const islandRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const island = islandRef.current;
+    if (!island) return;
+    const leave = (event: MouseEvent) => {
+      window.clearTimeout(hoverTimer.current);
+      if ((!pinned && autoHide) || moreOpen) {
+        // Give the user time to read the new totals if the bar shrank away
+        // horizontally. Moving down to another window still hides it promptly.
+        const delay = event.clientY >= 0 && event.clientY < island.clientHeight
+          ? Math.max(CLOSE_DELAY, shrinkGraceUntil.current - performance.now())
+          : CLOSE_DELAY;
+        hoverTimer.current = window.setTimeout(() => {
+          setMoreOpen(false);
+          if (!pinned && autoHide) setExpanded(false);
+        }, delay);
+      }
+    };
+    island.addEventListener("mouseleave", leave);
+    return () => island.removeEventListener("mouseleave", leave);
+  }, [pinned, autoHide, moreOpen]);
 
   const togglePin = () => {
     setPinned(!pinned);
@@ -297,23 +412,8 @@ export function FloatBar() {
   // 打开主控制面板
   const handleOpenMain = (e: React.MouseEvent) => {
     e.stopPropagation();
+    setMoreOpen(false);
     void invoke("open_main_window_from_float");
-  };
-
-  // 立即同步会话日志
-  const handleSyncNow = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (isSyncing) return;
-    setIsSyncing(true);
-    try {
-      await usageApi.syncSessionUsage();
-    } catch (err) {
-      console.warn("Manual sync from float bar failed:", err);
-    } finally {
-      setTimeout(() => {
-        setIsSyncing(false);
-      }, 600);
-    }
   };
 
   // 隐藏/关闭悬浮栏：立即响应隐藏，绝无任何等待
@@ -329,33 +429,94 @@ export function FloatBar() {
   };
 
   const label = (key: string) => t(key, { lng: currentLang });
-  const ranges = [
-    ["all", "common.all", "floatBar.rangeAllHint"],
-    ["today", "floatBar.today", "floatBar.rangeTodayHint"],
-    ["session", "floatBar.session", "floatBar.rangeSessionHint"],
-  ] as const;
+  const sessionStart = start ? new Date(start * 1000).toLocaleString(locale) : "";
+  const syncStatus = counts ? t("floatBar.syncStatus", counts) : "";
+  const hint = [label("floatBar.capsuleHint"), label("floatBar.wheel")].join(" · ");
+  const rangeLabel = label(selected.name);
+  const exact = (key: string, count: number) =>
+    `${label(key)} ${fmtInt(count, locale)}`;
+  const tokenBreakdown = [
+    exact("usage.freshInput", input),
+    exact("usage.outputTokens", output),
+    exact("usage.cacheReadTokens", read),
+    exact("usage.logColumns.cacheWrite", write),
+  ].join(" · ");
+  const rates = `${label("usage.cacheHitRate")} ${hitRate} · ${label("usage.successRate")} ${successRate}`;
+  const copySummary = async () => {
+    if (recentOpen) {
+      if (!request) throw new Error("No current request");
+      await navigator.clipboard.writeText(request.text);
+      return { message: label("floatBar.requestCopied") };
+    }
+    const start = rangeMode === "session" ? " " + sessionStart + " →" : "";
+    const text = [
+      `${appType ? appName(appType) : label("floatBar.allApps")} · ${rangeLabel}${start} ${new Date().toLocaleString(locale)}`,
+      `${label("usage.cost")} ${money(totalCostNum, 6)} ${currency} · ${exact("usage.tokens", totalTokensNum)} · ${exact("usage.totalRequests", totalReqsNum)}`,
+      tokenBreakdown,
+      rates,
+    ].join("\n");
+    await navigator.clipboard.writeText(text);
+    return { message: label("floatBar.copied") };
+  };
+  const syncNow = async () => {
+    const result = await usageApi.syncSessionUsage().catch((error) => {
+      syncFailed();
+      throw error;
+    });
+    return {
+      message: t("usage.sessionSync.syncCompleted", {
+        imported: result.imported, files: result.filesScanned, errors: result.errors.length,
+      }),
+      warning: result.errors.length > 0,
+    };
+  };
 
   return (
     <div
+      ref={islandRef}
       className="float-island"
       data-open={showBar}
+      data-compact={compact}
+      data-mini={mini}
+      data-signal={signal}
+      onWheel={showBar || mini ? onWheel : undefined}
       onMouseEnter={handleMouseEnter}
-      onMouseLeave={handleMouseLeave}
       style={{ "--close-duration": CLOSE_DURATION + "ms" } as React.CSSProperties}
     >
       <div
         className="island-grip"
         data-tauri-drag-region
         onDoubleClick={handleOpenMain}
-        title={label("floatBar.hoverHint")}
+        title={syncStatus || label("floatBar.hoverHint")}
       />
       <div
+        ref={miniRef}
+        className="island-mini"
+        data-tauri-drag-region
+        aria-hidden={showBar || !mini}
+        onDoubleClick={handleOpenMain}
+        title={[appType && appName(appType), rangeLabel, syncStatus, hint].filter(Boolean).join(" · ")}
+      >
+        <span className="island-dot" />
+        {appType && <AppGlyph app={appType as AppId} size={12} badgeClassName="hidden" />}
+        <span className="island-mini-label">{rangeLabel}</span>
+        <span className="island-mini-cost">{placeholder ?? money(totalCostNum, 2)}</span>
+        <Cpu size={12} color="#64e1da" />
+        <span>{placeholder ?? formatTokensCompact(totalTokensNum, locale)}</span>
+      </div>
+      <div
         className="island-body"
+        style={{ paddingInline: bodyPadding, minWidth: isPlaceholderData ? Math.min(barWidth, maxWidth) : undefined }}
         data-tauri-drag-region
         ref={capsuleRef}
         aria-hidden={!showBar}
         onDoubleClick={handleOpenMain}
-        title={label("floatBar.capsuleHint")}
+        title={hint}
+        onClickCapture={(event) => {
+          if (moreOpen && !(event.target as Element).closest(".island-more")) {
+            setMoreOpen(false);
+          }
+        }}
       >
         <div className="island-content" data-tauri-drag-region>
           <div className="island-viewport" data-tauri-drag-region>
@@ -366,59 +527,82 @@ export function FloatBar() {
               style={{ maxWidth: rowLimit, translate: "0 -" + currentPage * ROW_HEIGHT + "px" }}
             >
               <div className="island-ranges" onDoubleClick={(e) => e.stopPropagation()}>
-                {ranges.map(([id, name, hint]) => (
+                {FLOAT_RANGES.map(({ id, name, hint }) => (
                   <button
                     key={id}
                     type="button"
-                    tabIndex={showBar && currentPage === 0 ? 0 : -1}
                     aria-pressed={rangeMode === id}
-                    onClick={(event) => handleSelectMode(id, event)}
-                    title={id === "session" && rangeMode === id
-                      ? t("floatBar.rangeSessionActiveHint", {
-                          lng: currentLang, time: sessionStartTimeFormatted,
-                        })
+                    onClick={() => select(id, "click")}
+                    title={id === "session" && sessionStart
+                      ? t("floatBar.rangeSessionActiveHint", { time: sessionStart })
                       : label(hint)}
                   >
                     {label(name)}
                   </button>
                 ))}
               </div>
-              <Reading
-                icon={<Coins color="#4ade80" />}
-                value={money(totalCostNum, 2)}
-                title={label("usage.cost")}
-              />
-              <Reading
-                icon={<Cpu color="#64e1da" />}
-                value={formatTokensCompact(totalTokensNum)}
-                unit="tk"
-                title={label("usage.tokens")}
-              />
-              <Reading
-                icon={<Layers color="#b69eff" />}
-                value={String(totalReqsNum)}
-                unit={reqUnit}
-                title={label("usage.totalRequests")}
-              />
+              <button
+                type="button"
+                className="island-reading island-cost"
+                aria-expanded={panel?.kind === "cost"}
+                aria-label={label("floatBar.costTrend")}
+                onClick={() => toggleView("cost")}
+                onDoubleClick={(event) => event.stopPropagation()}
+                title={[label("floatBar.costTrend"), !placeholder && moneyTitle(totalCostNum, 6)].filter(Boolean).join(" · ")}
+              >
+                <Coins color="#4ade80" />
+                <span className="island-value">{placeholder ?? money(totalCostNum, 2)}</span>
+              </button>
+              <button
+                type="button"
+                className="island-reading island-tokens"
+                aria-expanded={panel?.kind === "tokens"}
+                aria-label={label("floatBar.tokenTrend")}
+                onClick={() => toggleView("tokens")}
+                onDoubleClick={(event) => event.stopPropagation()}
+                title={placeholder ? label("floatBar.tokenTrend") : `${exact("usage.tokens", totalTokensNum)}\n${tokenBreakdown}`}
+              >
+                <Cpu color="#64e1da" />
+                <span className="island-value">
+                  {placeholder ?? formatTokensCompact(totalTokensNum, locale)}<small>tk</small>
+                </span>
+              </button>
+              <button
+                className="island-reading island-requests"
+                type="button"
+                aria-expanded={recentOpen}
+                onClick={() => toggleView("recent")}
+                onDoubleClick={(event) => event.stopPropagation()}
+                aria-label={label("floatBar.recent")}
+                title={[label("floatBar.recent"), !placeholder && rates].filter(Boolean).join("\n")}
+              >
+                <History color="#b69eff" />
+                <span className="island-value">
+                  {placeholder ?? fmtInt(totalReqsNum, locale)}<small>{reqUnit}</small>
+                </span>
+              </button>
               {activeApps.map((app) => (
-                <Reading
+                <button
                   key={app.appType}
-                  icon={
-                    <AppGlyph
-                      app={app.appType as AppId}
-                      size={12}
-                      badgeClassName="hidden"
-                    />
-                  }
-                  value={money(app.cost, 2)}
-                  title={`${APP_DISPLAY_NAME[app.appType as AppId] ?? app.appType} · ${money(app.cost, 2)} · ${formatTokensCompact(app.tokens)} tokens · ${app.requests} ${reqUnit}`}
-                />
+                  className="island-reading island-app"
+                  type="button"
+                  disabled={!!placeholder}
+                  aria-pressed={appType === app.appType}
+                  onDoubleClick={(event) => event.stopPropagation()}
+                  onClick={() => toggleView("summary", app.appType)}
+                  aria-label={t("floatBar.appDetails", { app: appName(app.appType) })}
+                  title={placeholder ?? `${t("floatBar.appDetails", { app: appName(app.appType) })}\n${money(app.cost, 2)} · ${formatTokensCompact(app.tokens, locale)} tokens · ${app.requests} ${reqUnit}`}
+                >
+                  <AppGlyph app={app.appType as AppId} size={12} badgeClassName="hidden" />
+                  <span className="island-value">{placeholder ?? money(app.cost, 2)}</span>
+                </button>
               ))}
             </div>
           </div>
           {paged && pageCount > 1 && (
             <button
               className="island-next"
+              style={{ width: pageControlWidth - 4 }}
               type="button"
               tabIndex={showBar ? 0 : -1}
               onDoubleClick={(event) => event.stopPropagation()}
@@ -428,16 +612,14 @@ export function FloatBar() {
               {currentPage + 1}/{pageCount} ›
             </button>
           )}
-          <div className="island-tools" onDoubleClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
+          <div className="island-tools" ref={toolsRef} onDoubleClick={(e) => e.stopPropagation()}>
+            <ActionButton
+              icon={<RefreshCw className="island-sync-icon" />}
               tabIndex={showBar ? 0 : -1}
-              onClick={handleSyncNow}
-              disabled={isSyncing}
-              title={label("floatBar.syncNow")}
-            >
-              <RefreshCw className={isSyncing ? "animate-spin" : undefined} />
-            </button>
+              title={[label("floatBar.syncNow"), syncStatus].filter(Boolean).join("\n")}
+              errorTitle={label("floatBar.syncFailed")}
+              action={syncNow}
+            />
             <button
               type="button"
               tabIndex={showBar ? 0 : -1}
@@ -448,24 +630,126 @@ export function FloatBar() {
               {pinned ? <Pin /> : <PinOff />}
             </button>
             <button
+              ref={moreButton}
               type="button"
+              className="island-more"
               tabIndex={showBar ? 0 : -1}
-              onClick={handleOpenMain}
-              title={label("floatBar.openFullDashboard")}
+              aria-haspopup="menu"
+              aria-controls={menuVisible ? "island-more-menu" : undefined}
+              aria-expanded={menuVisible}
+              aria-label={label("floatBar.more")}
+              title={label("floatBar.more")}
+              onClick={() => setMoreOpen(!moreOpen)}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setMoreOpen(true);
+                }
+              }}
             >
-              <SlidersHorizontal />
+              <Ellipsis />
             </button>
             <button
+              className="island-detail-toggle"
               type="button"
               tabIndex={showBar ? 0 : -1}
-              onClick={handleHideBar}
-              title={label("floatBar.hide")}
+              aria-expanded={panelOpen && !menuVisible}
+              onClick={() => {
+                if (menuVisible && panelOpen) setMoreOpen(false);
+                else if (panelOpen) closeView();
+                else toggleView("summary");
+              }}
+              title={label(panelOpen && !menuVisible ? "floatBar.collapse" : "floatBar.details")}
             >
-              <ChevronUp />
+              {panelOpen && !menuVisible ? <ChevronUp /> : <ChevronDown />}
             </button>
           </div>
         </div>
       </div>
+      {menuVisible ? (
+        <div
+          ref={menuRef}
+          id="island-more-menu"
+          className="island-menu"
+          data-narrow={narrowMenu}
+          role="menu"
+          aria-label={label("floatBar.more")}
+          style={{ top: PANEL_TOP, width: barWidth, height: menuHeight }}
+          onKeyDown={onMenuKey}
+        >
+          <ActionButton
+            icon={<Copy />}
+            tabIndex={0}
+            caption={label(recentOpen ? "floatBar.copyOne" : "floatBar.copyUsage")}
+            title={label(recentOpen ? "floatBar.copyRequest" : "floatBar.copy")}
+            errorTitle={label("prompts.copyFailed")}
+            disabled={recentOpen ? !request : !!placeholder || !summary}
+            action={copySummary}
+          />
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            className="island-mini-toggle"
+            disabled={pinned || !autoHide}
+            onClick={() => setIdle(mini ? "grip" : "mini")}
+            aria-checked={mini}
+            title={label(pinned || !autoHide ? "floatBar.miniDisabled" : mini ? "floatBar.grip" : "floatBar.mini")}
+          >
+            <Minimize2 />
+            <span>{label(mini ? "floatBar.useGrip" : "floatBar.useMini")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={handleOpenMain}
+            title={label("floatBar.openFullDashboard")}
+          >
+            <SlidersHorizontal />
+            <span>{label("floatBar.dashboard")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={handleHideBar}
+            title={label("floatBar.hide")}
+          >
+            <EyeOff />
+            <span>{label("floatBar.hideBar")}</span>
+          </button>
+        </div>
+      ) : panelOpen && panel && (
+        <section
+          className="island-panel"
+          data-view={panel.kind}
+          style={{ top: PANEL_TOP, width: barWidth, height: panelHeight }}
+          aria-label={appType ? appName(appType) : label("floatBar.allApps")}
+        >
+          {panel.kind === "recent" ? (
+            <RecentReadings
+              request={request}
+              pending={recent.isPending}
+              error={recent.isError}
+              index={index}
+              count={logs.length}
+              onSelect={(i) => setOlderId(i === 0 ? undefined : logs[i]?.requestId)}
+            />
+          ) : panel.kind === "summary" ? (
+            <UsageReadings
+              appType={appType}
+              cost={placeholder ?? money(totalCostNum, 4)}
+              tokens={placeholder ?? formatTokensCompact(totalTokensNum, locale)}
+              requests={placeholder ?? fmtInt(totalReqsNum, locale) + " " + reqUnit}
+              input={placeholder ?? formatTokensCompact(input, locale)}
+              output={placeholder ?? formatTokensCompact(output, locale)}
+              hitRate={placeholder ?? hitRate}
+              successRate={placeholder ?? successRate}
+              breakdown={placeholder ?? tokenBreakdown}
+            />
+          ) : (
+            <Trend range={activeRange} metric={panel.kind} appType={appType} />
+          )}
+        </section>
+      )}
     </div>
   );
 }

@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "CC Switch Lite",
         "decorations": false,
         "width": 1100,

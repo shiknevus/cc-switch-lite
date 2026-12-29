@@ -51,6 +51,7 @@ export const usageApi = {
     appType?: string,
     providerName?: string,
     model?: string,
+    compact?: boolean,
   ): Promise<DailyStats[]> => {
     return invoke("get_usage_trends", {
       startDate,
@@ -58,6 +59,7 @@ export const usageApi = {
       appType,
       providerName,
       model,
+      compact,
     });
   },
 
@@ -116,6 +118,10 @@ export const usageApi = {
       page,
       pageSize,
     });
+  },
+
+  getRecentRequests: async (filters: LogFilters): Promise<RequestLog[]> => {
+    return invoke("get_recent_requests", { filters });
   },
 
   getRequestDetail: async (requestId: string): Promise<RequestLog | null> => {

@@ -1702,6 +1702,18 @@ impl Database {
         provider_name: Option<&str>,
         model: Option<&str>,
     ) -> Result<Vec<DailyStats>, AppError> {
+        self.get_usage_trends(start_date, end_date, app_type, provider_name, model, false)
+    }
+
+    pub fn get_usage_trends(
+        &self,
+        start_date: Option<i64>,
+        end_date: Option<i64>,
+        app_type: Option<&str>,
+        provider_name: Option<&str>,
+        model: Option<&str>,
+        compact: bool,
+    ) -> Result<Vec<DailyStats>, AppError> {
         let conn = lock_conn!(self.conn);
         let filter = UsageFilter {
             app_type,
@@ -1713,13 +1725,26 @@ impl Database {
         let end_ts = end_date.unwrap_or_else(|| Local::now().timestamp());
         let mut start_ts = start_date.unwrap_or_else(|| end_ts - 24 * 60 * 60);
 
-        if start_ts >= end_ts {
+        // Resetting "Session" and opening the panel can happen within one second.
+        // Never fall back to yesterday's data for a brand-new session.
+        if compact && start_ts > end_ts {
+            return Ok(Vec::new());
+        }
+        if !compact && start_ts >= end_ts {
             start_ts = end_ts - 24 * 60 * 60;
         }
 
         let duration = end_ts - start_ts;
         if duration <= 24 * 60 * 60 {
-            let bucket_seconds: i64 = 60 * 60;
+            // At most 96 samples. The dashboard keeps its hourly buckets.
+            let bucket_seconds: i64 = if compact {
+                [1, 5, 15, 30, 60, 300, 600, 900]
+                    .into_iter()
+                    .find(|&seconds| duration <= seconds * 96)
+                    .unwrap_or(900)
+            } else {
+                60 * 60
+            };
             let mut bucket_count: i64 = if duration <= 0 {
                 1
             } else {
@@ -2435,7 +2460,7 @@ impl Database {
         let conn = lock_conn!(self.conn);
 
         let conditions = build_request_log_conditions(&conn, filters)?;
-        let (where_clause, mut params) = conditions.into_where();
+        let (where_clause, params) = conditions.into_where();
 
         // 获取总数
         let count_sql = format!(
@@ -2464,10 +2489,35 @@ impl Database {
         };
         drop(count_cache);
 
-        // 获取数据
-        let offset = page * page_size;
-        params.push(Box::new(page_size as i64));
-        params.push(Box::new(offset as i64));
+        let offset = i64::from(page) * i64::from(page_size);
+        let data = Self::request_rows(&conn, &where_clause, params, page_size, offset)?;
+        Ok(PaginatedLogs {
+            data,
+            total,
+            page,
+            page_size,
+        })
+    }
+
+    /// 悬浮条只需最新五条，不执行分页的 COUNT，也不替换主面板的计数缓存。
+    pub fn get_recent_requests(
+        &self,
+        filters: &LogFilters,
+    ) -> Result<Vec<RequestLogDetail>, AppError> {
+        let conn = lock_conn!(self.conn);
+        let (where_clause, params) = build_request_log_conditions(&conn, filters)?.into_where();
+        Self::request_rows(&conn, &where_clause, params, 5, 0)
+    }
+
+    fn request_rows(
+        conn: &Connection,
+        where_clause: &str,
+        mut params: Vec<Box<dyn rusqlite::ToSql>>,
+        limit: u32,
+        offset: i64,
+    ) -> Result<Vec<RequestLogDetail>, AppError> {
+        params.push(Box::new(i64::from(limit)));
+        params.push(Box::new(offset));
 
         let logs_pname = provider_name_coalesce("l", "p");
         let logs_fresh_input = fresh_input_sql("l");
@@ -2483,7 +2533,7 @@ impl Database {
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              {where_clause}
-             ORDER BY l.created_at DESC
+             ORDER BY l.created_at DESC, l.rowid DESC
              LIMIT ? OFFSET ?"
         );
 
@@ -2496,16 +2546,11 @@ impl Database {
 
         for row in rows {
             let mut log = row?;
-            Self::maybe_backfill_log_costs(&conn, &mut log, &mut pricing_cache)?;
+            Self::maybe_backfill_log_costs(conn, &mut log, &mut pricing_cache)?;
             logs.push(log);
         }
 
-        Ok(PaginatedLogs {
-            data: logs,
-            total,
-            page,
-            page_size,
-        })
+        Ok(logs)
     }
 
     /// 获取单个请求详情

@@ -71,12 +71,13 @@ pub fn notify_log_recorded() {
     });
 }
 
-/// 一轮会话扫描结束。没有新行时也要通知，界面上的「上次同步」时间才能往前走。
-pub fn notify_sync_finished() {
+/// 每轮扫描都通知。只广播计数，错误文本中可能包含本地文件路径。
+pub fn notify_sync_finished(imported: u32, errors: usize) {
     let Some(handle) = APP_HANDLE.get() else {
         return;
     };
-    if let Err(error) = handle.emit(EVENT_USAGE_SYNC_FINISHED, ()) {
+    let payload = serde_json::json!({ "imported": imported, "errors": errors });
+    if let Err(error) = handle.emit(EVENT_USAGE_SYNC_FINISHED, payload) {
         log::warn!("emit {EVENT_USAGE_SYNC_FINISHED} 失败: {error}");
     }
 }
