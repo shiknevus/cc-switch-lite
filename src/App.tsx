@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { focusManager, useQuery } from "@tanstack/react-query";
 import { UsageDashboard } from "@/components/usage/UsageDashboard";
+import { AccountCenter } from "@/components/accounts/AccountCenter";
 import { ThemeProvider, useTheme } from "@/components/theme-provider";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Toaster } from "@/components/ui/sonner";
@@ -114,6 +115,7 @@ function Dashboard() {
 
   const extraActions = (
     <div className="flex items-center gap-1 ps-1 border-s border-border">
+      <AccountCenter parked={parked} />
       {/* 桌面悬浮顶栏快捷开关 */}
       <Button
         variant="ghost"

@@ -32,6 +32,8 @@ import { appName, RecentReadings, UsageReadings, useRequestReading } from "./Rea
 import { Trend } from "./Trend";
 import { FLOAT_RANGES, useFloatRange } from "./useFloatRange";
 import { useFloatSignal } from "./useFloatSignal";
+import { useAccounts } from "@/hooks/useAccounts";
+import { AccountQuota, QuotaReading } from "./AccountQuota";
 import { usageApi } from "@/lib/api/usage";
 import "./FloatBar.css";
 
@@ -42,7 +44,7 @@ const CLOSE_DURATION = 175;
 const WINDOW_MARGIN = 7;
 const ROW_HEIGHT = 28;
 const PANEL_TOP = 45;
-type PanelKind = "cost" | "tokens" | "summary" | "recent";
+type PanelKind = "cost" | "tokens" | "summary" | "recent" | "quota";
 type Panel = { kind: PanelKind; appType?: string };
 
 function ActionButton({
@@ -128,6 +130,12 @@ export function FloatBar() {
   const showBar = expanded || pinned || !autoHide;
   const enabled = settings?.floatBarEnabled === true;
   const active = enabled && (showBar || mini);
+  const accounts = useAccounts("island", active);
+  const showQuota = accounts.status?.preferences.showInIsland ?? true;
+  const quotaOpen = panel?.kind === "quota";
+  useEffect(() => {
+    if (!showQuota && quotaOpen) setPanel(null);
+  }, [showQuota, quotaOpen]);
   const panelOpen = enabled && showBar && !!panel;
   const recentOpen = panel?.kind === "recent";
   const [olderId, setOlderId] = useState<string>();
@@ -310,12 +318,26 @@ export function FloatBar() {
     observer.observe(metrics);
     for (const cell of metrics.children) observer.observe(cell);
     return () => observer.disconnect();
-  }, [activeApps, rowLimit, showBar, currentPage, appType]);
+  }, [activeApps, rowLimit, showBar, currentPage, appType, showQuota]);
 
   useLayoutEffect(() => setPage(0), [activeRange, pageCount]);
+  // An amount can be wider than a percentage. Keep the highlighted quota
+  // reading in view when switching accounts causes the metrics to wrap.
+  useLayoutEffect(() => {
+    if (!quotaOpen) return;
+    const reading = metricsRef.current?.querySelector<HTMLElement>(".island-quota-reading");
+    if (reading) setPage(Math.round(reading.offsetTop / ROW_HEIGHT));
+  }, [accounts.selected?.id, activeRange, metricsWidth, pageCount, quotaOpen, rowLimit]);
 
   const trend = panel?.kind === "cost" || panel?.kind === "tokens";
-  const panelHeight = barWidth < (trend ? 460 : 600) ? 132 : 94;
+  const limitCount = accounts.selected?.quota?.limits.length ?? 0;
+  // Match the 174px quota grid and keep the entire native window under 240px.
+  const quotaPadding = Math.min(28, Math.max(16, barWidth * 0.03));
+  const columns = Math.max(1, Math.floor((barWidth - 2 * quotaPadding + 12) / 194));
+  const quotaHeight = !accounts.selected ? 80 : limitCount === 0 ? 106
+    : barWidth < 440 ? Math.min(186, 65 + 31 * limitCount)
+    : limitCount > columns ? 186 : 132;
+  const panelHeight = quotaOpen ? quotaHeight : barWidth < (trend ? 460 : 600) ? 132 : 94;
   const narrowMenu = barWidth < (isEn || isJa ? 580 : 470);
   const menuHeight = narrowMenu ? 82 : 46;
   const customHeight = menuVisible || panelOpen ?
@@ -495,6 +517,7 @@ export function FloatBar() {
         <span className="island-mini-cost">{placeholder ?? formattedCost(2)}</span>
         <Cpu size={12} color="#64e1da" />
         <span>{placeholder ?? formatTokensCompact(totalTokensNum, locale)}</span>
+        {showQuota && <QuotaReading account={accounts.selected} mini />}
       </div>
       <div
         className="island-body"
@@ -573,6 +596,9 @@ export function FloatBar() {
                   {placeholder ?? fmtInt(totalReqsNum, locale)}<small>{reqUnit}</small>
                 </span>
               </button>
+              {showQuota && (
+                <QuotaReading account={accounts.selected} open={quotaOpen} toggle={() => toggleView("quota")} />
+              )}
               {activeApps.map((app) => (
                 <button
                   key={app.appType}
@@ -713,9 +739,11 @@ export function FloatBar() {
           className="island-panel"
           data-view={panel.kind}
           style={{ top: PANEL_TOP, width: barWidth, height: panelHeight }}
-          aria-label={appType ? appName(appType) : label("floatBar.allApps")}
+          aria-label={quotaOpen ? label("accounts.quota") : appType ? appName(appType) : label("floatBar.allApps")}
         >
-          {panel.kind === "recent" ? (
+          {panel.kind === "quota" ? (
+            <AccountQuota controller={accounts} />
+          ) : panel.kind === "recent" ? (
             <RecentReadings
               request={request}
               pending={recent.isPending}

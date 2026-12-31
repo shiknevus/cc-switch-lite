@@ -2,6 +2,7 @@
 #[link(name = "resource", kind = "static", modifiers = "-bundle")]
 unsafe extern "C" {}
 
+mod accounts;
 pub mod auto_launch;
 pub mod claude_desktop_config;
 pub mod codex_config;
@@ -160,6 +161,7 @@ pub fn run() {
             })?;
             let settings = state.settings();
             app.manage(state.clone());
+            app.manage(accounts::Accounts::new(&config::get_app_config_dir()));
             let silent = settings.silent_startup && auto_launch::started_with_silent_arg();
 
             // 托盘要在 AppState 之后建：菜单文案按数据库里的界面语言取
@@ -241,6 +243,17 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            accounts::auth_get_status,
+            accounts::auth_start_login,
+            accounts::auth_cancel_login,
+            accounts::auth_open_login,
+            accounts::auth_submit_code,
+            accounts::auth_set_default_account,
+            accounts::auth_remove_account,
+            accounts::auth_save_preferences,
+            accounts::auth_refresh_quota,
+            accounts::auth_open_center,
+            accounts::auth_take_open_request,
             commands::usage::get_usage_summary_by_app,
             commands::usage::get_usage_trends,
             commands::usage::get_usage_first_date,

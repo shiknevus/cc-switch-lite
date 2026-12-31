@@ -209,6 +209,115 @@ test("minute controls include all 60 seconds without widening explicit second ra
   assert.equal(resolveUsageRange({preset:"custom",customStartDate:start,customEndDate:start}).endDate,start);
 });
 
+const quotas = load("lib/accountQuota.ts");
+test("quota selection stays on a supported account and cannot roll back on a late status", () => {
+  const plan = { id: "plan", provider: "qoder_oauth" };
+  const a = { id: "first", provider: "codex_oauth" };
+  const b = { id: "second", provider: "github_copilot" };
+  const current = { accounts: [plan, a, b], selectedId: "second", revision: 6 };
+  const older = { ...current, revision: 5, selectedId: "first" };
+  assert.equal(quotas.newerAccounts(current, older), current);
+  assert.equal(quotas.newerAccounts(undefined, current), current);
+  assert.equal(quotas.selectedAccount(current), b);
+  assert.equal(quotas.selectedAccount({ ...current, selectedId: "removed" }), a);
+  assert.equal(quotas.selectedAccount({ ...current, accounts: [plan] }), undefined);
+  assert.deepEqual(quotas.quotaAccounts(current), [a, b]);
+  assert.equal(quotas.selectedAccount(), undefined);
+});
+
+test("quota updates respect the five-minute interval, expired grants and unsupported plans", () => {
+  const account = { provider: "codex_oauth", attemptedAt: 1000 };
+  assert.equal(quotas.needsRefresh(account, 300999), false);
+  assert.equal(quotas.needsRefresh(account, 301000), true);
+  assert.equal(quotas.needsRefresh(account, 999), true);
+  const expired = { ...account, error: "reauthorize" };
+  assert.equal(quotas.needsRefresh(expired, 500000), false);
+  assert.equal(quotas.needsRefresh({ ...expired, linked: true }, 500000), true);
+  assert.equal(quotas.needsRefresh({ provider: "grokbuild_desktop_account" }, 500000), false);
+  assert.equal(quotas.needsRefresh({ provider: "qoder_oauth" }, 500000), false);
+});
+
+test("remaining quota distinguishes exhausted, unknown, unlimited and absolute balances", () => {
+  const { primaryLimit, limitValue, limitDetail, quotaTone } = quotas;
+  const spent = { name: "five_hour", remainingPercent: 0 };
+  const weekly = { name: "seven_day", remainingPercent: 27 };
+  const credit = { name: "balance", remaining: 7.5, unit: "CNY" };
+  const free = { name: "chat", unlimited: true };
+  const choose = (...limits) => primaryLimit({ quota: { limits } });
+  assert.equal(choose(free, credit, weekly, spent), spent);
+  assert.equal(choose(free, credit, weekly), weekly);
+  assert.equal(choose(free, credit), credit);
+  assert.equal(choose(free), free);
+  assert.equal(limitValue(credit, "en"), "7.5 CNY");
+  assert.equal(limitValue(free, "en"), "∞");
+  assert.equal(limitValue(spent, "en"), "0%");
+  assert.equal(limitValue(choose(), "en"), "—");
+  assert.equal(limitValue({ remainingPercent: 99.9 }, "en"), ">99%");
+  assert.equal(limitValue({ remainingPercent: 0.4 }, "en"), "<1%");
+  assert.equal(limitDetail({ remaining: 0, total: 20 }, "en"), "0 / 20");
+  assert.equal(quotaTone(spent), "low");
+  assert.equal(quotaTone({ remainingPercent: 25 }), "warn");
+  assert.equal(quotaTone(weekly), "normal");
+});
+
+test("the island marks cached data and keeps account logins out of the summary and tooltips", () => {
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const { createElement } = require("react");
+  const en = JSON.parse(read("src/i18n/locales/en.json"));
+  const t = (key, options = {}) => key.split(".").reduce((v, k) => v?.[k], en) ?? options.defaultValue;
+  const modules = {
+    "@/lib/accountQuota": quotas,
+    "react-i18next": { useTranslation: () => ({ t, i18n: { language: "en" } }) },
+    "@/components/usage/format": { getLocaleFromLanguage: () => "en" },
+    "./QuotaLines.css": {},
+  };
+  const lines = load("components/accounts/QuotaLines.tsx", modules);
+  const { QuotaReading, AccountQuota } = load("components/float-bar/AccountQuota.tsx", {
+    ...modules, "@/components/accounts/QuotaLines": lines, "@/lib/api/accounts": {},
+    "@/components/shell/AppGlyph": { AppGlyph: () => null },
+  });
+  const account = {
+    id: "id", provider: "codex_oauth", login: "private@example.com", error: "noQuota",
+    quota: { fetchedAt: 60000, limits: [
+      { name: "five_hour", remainingPercent: 12 }, { name: "seven_day", remainingPercent: 0 },
+    ] },
+  };
+  const render = (component, props) => renderToStaticMarkup(createElement(component, props));
+  for (const mini of [true, false]) {
+    const reading = render(QuotaReading, { account, mini });
+    assert.match(reading, /≈0%/);
+    assert.doesNotMatch(reading, /private@example.com/);
+  }
+  assert.equal(render(QuotaReading, { mini: true }), "");
+  const controller = { status: { accounts: [account] }, selected: account, busy: new Set() };
+  const panel = render(AccountQuota, { controller });
+  assert.doesNotMatch(panel, /private@example.com/);
+  assert.match(panel, /pr•••@example.com/);
+  assert.match(panel, /aria-valuenow="0"/);
+  assert.ok(panel.includes(en.accounts.stale));
+  assert.ok(panel.includes(en.accounts.errors.noQuota));
+  assert.equal(quotas.errorLabel("https://example.org/secret?code=example", t), en.accounts.errors.unavailable);
+});
+
+test("all account methods and backend errors have localized messages", () => {
+  const source = read("src-tauri/src/accounts/model.rs");
+  const variants = (name) => [...source.split("pub enum " + name + " {")[1].split("}")[0].matchAll(/(\w+),/g)].map(m => m[1]);
+  const snake = (key) => key.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+  assert.deepEqual(quotas.providers.slice().sort(), variants("Provider").map(snake).sort());
+  const messages = variants("AuthError").map(name => name[0].toLowerCase() + name.slice(1));
+  for (const locale of ["zh", "zh-TW", "ja", "en"]) {
+    const { accounts } = JSON.parse(read("src/i18n/locales/" + locale + ".json"));
+    assert.deepEqual(Object.keys(accounts.errors).sort(), messages.slice().sort());
+    for (const key of messages) assert.ok(accounts.errors[key].trim());
+    for (const service of Object.values(quotas.services)) {
+      for (const method of service.methods) assert.ok(accounts.methods[method].trim());
+    }
+    for (const preference of ["autoRefresh", "openBrowser", "showInIsland"]) {
+      assert.ok(accounts[preference].trim() && accounts[preference + "Hint"].trim());
+    }
+  }
+});
+
 test("translated labels resolve in all four locales and include their interpolation data", () => {
   const locales = ["zh", "zh-TW", "en", "ja"].map((name) =>
     JSON.parse(read("src/i18n/locales/" + name + ".json")),
