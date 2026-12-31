@@ -341,12 +341,14 @@ fn sync_file(
             })
             .unwrap_or([Decimal::ZERO; 5])
             .map(|amount| amount.to_string());
-        tx.execute("INSERT INTO proxy_request_logs (request_id, provider_id, app_type, model, request_model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+        tx.prepare_cached(
+"INSERT INTO proxy_request_logs (request_id, provider_id, app_type, model, request_model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd, latency_ms, status_code, session_id, provider_type, is_streaming, cost_multiplier, created_at, data_source, input_token_semantics)
             VALUES (?1,?2,?3,?4,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,200,?14,?15,1,'1',?16,?15,?17)
             ON CONFLICT(request_id) DO UPDATE SET model=excluded.model,request_model=excluded.request_model,provider_id=excluded.provider_id,input_token_semantics=excluded.input_token_semantics,input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,cache_read_tokens=excluded.cache_read_tokens,cache_creation_tokens=excluded.cache_creation_tokens,
-            input_cost_usd=excluded.input_cost_usd,output_cost_usd=excluded.output_cost_usd,cache_read_cost_usd=excluded.cache_read_cost_usd,cache_creation_cost_usd=excluded.cache_creation_cost_usd,total_cost_usd=excluded.total_cost_usd",
-            rusqlite::params![request,record.provider,"qoder",record.model,record.usage.input_tokens,record.usage.output_tokens,record.usage.cache_read_tokens,record.usage.cache_creation_tokens,
+            input_cost_usd=excluded.input_cost_usd,output_cost_usd=excluded.output_cost_usd,cache_read_cost_usd=excluded.cache_read_cost_usd,cache_creation_cost_usd=excluded.cache_creation_cost_usd,total_cost_usd=excluded.total_cost_usd"
+)?.execute(
+rusqlite::params![request,record.provider,"qoder",record.model,record.usage.input_tokens,record.usage.output_tokens,record.usage.cache_read_tokens,record.usage.cache_creation_tokens,
                 amounts[0],amounts[1],amounts[2],amounts[3],amounts[4],record.session,source,record.created,INPUT_TOKEN_SEMANTICS_FRESH])?;
         // 自带模型扣的是 Qoder 的额度，不计费用
         if record.custom {

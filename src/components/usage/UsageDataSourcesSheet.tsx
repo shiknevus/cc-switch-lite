@@ -1,5 +1,11 @@
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { useQuery } from "@tanstack/react-query";
+import { usageApi } from "@/lib/api/usage";
+import { settingsApi } from "@/lib/api/settings";
+import { usageKeys } from "@/lib/query/usage";
+import { toast } from "@/lib/toast";
+import { QueryNotice } from "./QueryNotice";
 import { Loader2 } from "lucide-react";
 import {
   Sheet,
@@ -58,6 +64,86 @@ function SourceCard({
       </div>
       {children}
     </section>
+  );
+}
+
+function StorageSection() {
+  const { t } = useTranslation();
+  const query = useQuery({
+    queryKey: usageKeys.storage(),
+    queryFn: usageApi.getUsageStorageInfo,
+    staleTime: 0,
+  });
+  const info = query.data;
+  const openFolder = async () => {
+    try {
+      await settingsApi.openAppConfigFolder();
+    } catch (error) {
+      toast.error(String(error));
+    }
+  };
+  return (
+    <SourceCard
+      title={t("usage.storage.title")}
+      help={{ title: t("usage.storage.title"), body: t("usage.storage.help") }}
+      trailing={
+        <Button type="button" variant="quiet" size="compact" onClick={openFolder}>
+          {t("usage.modelsDevAutoSync.openFolder")}
+        </Button>
+      }
+    >
+      <QueryNotice query={query} />
+      {query.isLoading && <Loader2 className="h-4 w-4 animate-spin" />}
+      {info && (
+        <div className="flex flex-col gap-2 text-caption text-fg-2">
+          {info.scanIssues.length > 0 && (
+            <section className="flex flex-col gap-1 rounded-control bg-subtle px-3 py-2">
+              <h4 className="font-medium text-fg-1">{t("usage.storage.scanIssues")}</h4>
+              {info.scanIssues.map((issue, index) => (
+                <div key={issue.source + index}>
+                  <p className="text-warning-text">{t("usage.storage.scanIssue", { ...issue })}</p>
+                  {issue.firstError && (
+                    <p className="select-text break-all">{issue.firstError}</p>
+                  )}
+                </div>
+              ))}
+              {info.scanIssues.some((issue) => issue.deferredFiles > 0) && (
+                <p>{t("usage.storage.deferred")}</p>
+              )}
+            </section>
+          )}
+          <p>{t("usage.storage.retention", { days: info.retentionDays })}</p>
+          {info.inheritedHistory && <p>{t("usage.storage.inherited")}</p>}
+          <dl className="flex flex-col gap-1 rounded-control bg-subtle px-3 py-2">
+            {(["databasePath", "pricingPath", "restoreDir"] as const).map((key) => (
+              <div key={key}>
+                <dt className="font-medium text-fg-1">{t(`usage.storage.${key}`)}</dt>
+                <dd className="select-text break-all">{info[key]}</dd>
+              </div>
+            ))}
+          </dl>
+          <p>{t("usage.storage.pending", { count: info.pendingCosts })}</p>
+          {info.legacyAggregates > 0 && (
+            <p>{t("usage.storage.legacy", { count: info.legacyAggregates })}</p>
+          )}
+          {(["unverifiedReplays", "agyOverlap", "fallbackPairs"] as const).map((key) => {
+            const review = info[key];
+            if (!review.count) return null;
+            return (
+              <details key={key}>
+                <summary className="cursor-pointer text-warning-text">
+                  {t(`usage.storage.${key}`, { count: review.count })}
+                </summary>
+                <p className="my-1">{t("usage.storage.examples")}</p>
+                <ul className="max-h-36 select-text space-y-1 overflow-y-auto break-all">
+                  {review.examples.map((item) => <li key={item}>{item}</li>)}
+                </ul>
+              </details>
+            );
+          })}
+        </div>
+      )}
+    </SourceCard>
   );
 }
 
@@ -143,7 +229,7 @@ export function UsageDataSourcesSheet({
                 type="button"
                 variant="neutral"
                 size="compact"
-                disabled={syncing}
+                disabled={syncing || rebuildingCodex || rebuildingAgy}
                 onClick={onSyncNow}
               >
                 {syncing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
@@ -151,6 +237,8 @@ export function UsageDataSourcesSheet({
               </Button>
             </div>
           </SourceCard>
+
+          {open && <StorageSection />}
 
           {detectedApps.includes("codex") && (
             <SourceCard
@@ -168,7 +256,7 @@ export function UsageDataSourcesSheet({
                   type="button"
                   variant="neutral"
                   size="compact"
-                  disabled={rebuildingCodex}
+                  disabled={rebuildingCodex || rebuildingAgy || syncing}
                   onClick={onRebuildCodex}
                 >
                   {rebuildingCodex && (
@@ -196,7 +284,7 @@ export function UsageDataSourcesSheet({
                   type="button"
                   variant="neutral"
                   size="compact"
-                  disabled={rebuildingAgy}
+                  disabled={rebuildingAgy || rebuildingCodex || syncing}
                   onClick={onRebuildAgy}
                 >
                   {rebuildingAgy && (

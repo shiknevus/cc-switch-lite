@@ -21,16 +21,10 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { useUpdateModelPricing } from "@/lib/query/usage";
-import { modelsDevQueryOptions } from "@/lib/modelsDev";
-import {
-  flattenModels,
-  formatPrice,
-  type ModelsDevEntry,
-} from "@/lib/modelsDevPricing";
+import { useModelPricing, useUpdateModelPricing } from "@/lib/query/usage";
+import { modelsDevQueryOptions, type ModelsDevEntry } from "@/lib/modelsDev";
 import { isTextEditableTarget } from "@/utils/domUtils";
 
-export { flattenModels, formatPrice } from "@/lib/modelsDevPricing";
 
 // 全量约 5000 条：默认只展示最新发布的一批，搜索时才做全量匹配
 const DEFAULT_VISIBLE_ROWS = 50;
@@ -70,7 +64,8 @@ export function ModelsDevPickerDialog({
     retry: 1,
   });
 
-  const entries = useMemo(() => (data ? flattenModels(data) : []), [data]);
+  const entries = useMemo(() => data ?? [], [data]);
+  const pricing = useModelPricing();
 
   const providers = useMemo(() => {
     const map = new Map<string, string>();
@@ -116,13 +111,14 @@ export function ModelsDevPickerDialog({
     if (!selected) return;
 
     try {
+      const old = pricing.data?.find((row) => row.modelId === selected.normalizedId);
       await updatePricing.mutateAsync({
         modelId: selected.normalizedId,
         displayName: selected.modelName,
-        inputCost: formatPrice(selected.input),
-        outputCost: formatPrice(selected.output),
-        cacheReadCost: formatPrice(selected.cacheRead),
-        cacheCreationCost: formatPrice(selected.cacheWrite),
+        inputCost: selected.input,
+        outputCost: selected.output,
+        cacheReadCost: selected.cacheRead ?? old?.cacheReadCostPerMillion ?? "0",
+        cacheCreationCost: selected.cacheWrite ?? old?.cacheCreationCostPerMillion ?? "0",
       });
 
       toast.success(
@@ -170,7 +166,7 @@ export function ModelsDevPickerDialog({
       >
         <DialogHeader>
           <DialogTitle>
-            {t("usage.modelsDevPickerTitle", "从 models.dev 导入定价")}
+            {t("usage.modelsDevPickerTitle", { source: "models.dev" })}
           </DialogTitle>
           <DialogDescription>
             {t(
@@ -188,7 +184,7 @@ export function ModelsDevPickerDialog({
           ) : error ? (
             <Notice
               tone="danger"
-              title={`${t("usage.modelsDevLoadError", "加载 models.dev 数据失败")}: ${
+              title={`${t("usage.modelsDevLoadError", { source: "models.dev" })}: ${
                 error instanceof Error ? error.message : String(error)
               }`}
               actions={
@@ -290,7 +286,7 @@ export function ModelsDevPickerDialog({
                                 {column.label}
                               </div>
                               <div className="font-mono text-caption">
-                                ${formatPrice(column.value)}
+                                {column.value === null ? "—" : `$${column.value}`}
                               </div>
                             </div>
                           ))}

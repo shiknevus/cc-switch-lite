@@ -13,7 +13,7 @@ use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::services::calculator::{CostCalculator, ModelPricing};
 use crate::services::parser::{claude_cache_creation_1h_tokens, TokenUsage};
-use crate::services::usage_stats::{find_model_pricing, has_matching_proxy_usage_log, DedupKey};
+use crate::services::usage_stats::{claim_matching_proxy, find_model_pricing, DedupKey};
 use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -82,7 +82,7 @@ pub(crate) struct SyncCursor {
     pub last_modified: i64,
     pub last_line_offset: i64,
     pub last_byte_offset: Option<i64>,
-    /// 游标边界前尾部字节的指纹（仅 Claude 路径写入），用于识别文件被
+    /// 游标边界前尾部字节的指纹（Claude 和 Gemini），用于识别文件被
     /// 外部重写；NULL 表示无指纹可校验。
     pub last_tail_fingerprint: Option<i64>,
     /// Parser context or generation at the byte offset (DSH's unfinished steps and effort,
@@ -127,15 +127,53 @@ pub(crate) fn load_sync_cursors(db: &Database) -> Result<SyncCursors, AppError> 
         .map_err(|e| AppError::Database(format!("预取同步游标失败: {e}")))
 }
 
-fn merge_sync_step(
-    aggregate: &mut SessionSyncResult,
-    name: &str,
-    step: Result<SessionSyncResult, AppError>,
-) {
-    match step {
-        Ok(result) => aggregate.merge(result),
-        Err(error) => aggregate.errors.push(format!("{name} 同步失败: {error}")),
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScanIssue {
+    source: &'static str,
+    deferred_files: u32,
+    errors: usize,
+    first_error: Option<String>,
+}
+
+#[derive(Default)]
+struct ScanReport {
+    result: SessionSyncResult,
+    issues: Vec<ScanIssue>,
+}
+
+impl ScanReport {
+    fn collect(&mut self, name: &'static str, step: Result<SessionSyncResult, AppError>) {
+        let mut result = step.unwrap_or_else(|error| SessionSyncResult {
+            errors: vec![error.to_string()],
+            ..Default::default()
+        });
+        if !result.errors.is_empty() || result.deferred_files > 0 {
+            self.issues.push(ScanIssue {
+                source: name,
+                deferred_files: result.deferred_files,
+                errors: result.errors.len(),
+                first_error: result.errors.first().map(|e| e.chars().take(384).collect()),
+            });
+            for error in &mut result.errors {
+                if !error.starts_with(name) {
+                    *error = format!("{name}: {error}");
+                }
+            }
+        }
+        self.result.merge(result);
     }
+}
+
+// Detailed errors can contain local paths. Keep them in process and return
+// them only on demand to the storage panel, never in a broadcast event.
+static LAST_ISSUES: std::sync::Mutex<Vec<ScanIssue>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn last_scan_issues() -> Vec<ScanIssue> {
+    LAST_ISSUES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 type SyncStepFn = fn(&Database, &SyncCursors) -> Result<SessionSyncResult, AppError>;
@@ -214,54 +252,97 @@ pub fn sync_all_unlocked(db: &Database) -> SessionSyncResult {
             crate::services::session_usage_dsh::sync_dsh_usage,
         ),
     ];
-    let result = run_sync_steps(db, steps);
-    record_sync_completed(chrono::Utc::now().timestamp_millis());
+    let ScanReport { result, issues } = run_sync_steps(db, steps, 4);
+    *LAST_ISSUES.lock().unwrap_or_else(|e| e.into_inner()) = issues;
+    if result.errors.is_empty() && result.deferred_files == 0 {
+        record_sync_completed(chrono::Utc::now().timestamp_millis());
+    }
     notify_sync_result(&result);
     result
 }
 
-fn run_sync_steps(db: &Database, steps: &[SyncStep]) -> SessionSyncResult {
+fn run_sync_steps(db: &Database, steps: &[SyncStep], worker_limit: usize) -> ScanReport {
+    let mut report = ScanReport::default();
     // Never substitute an empty snapshot: pruned records would be billed again.
     let cursors = match load_sync_cursors(db) {
         Ok(cursors) => cursors,
         Err(error) => {
-            return SessionSyncResult {
-                errors: vec![format!("预取同步游标失败: {error}")],
-                ..Default::default()
-            }
+            report.collect("SQLite", Err(error));
+            return report;
         }
     };
+    // Importers share one writer. Limit concurrent I/O and parse buffers,
+    // and let short sources move on without waiting for the largest directory.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let worker_count = steps.len().min(worker_limit.max(1));
     std::thread::scope(|scope| {
-        // Borrow one snapshot rather than allocating a full table per source. File IO
-        // and parsing overlap; each importer still atomically commits records + cursor.
-        let workers: Vec<_> = steps
-            .iter()
-            .map(|&(name, sync)| {
-                let cursors = &cursors;
-                (
-                    name,
-                    std::thread::Builder::new()
-                        .name(format!("usage-{name}"))
-                        .spawn_scoped(scope, move || sync(db, cursors)),
-                )
+        let workers: Vec<_> = (0..worker_count)
+            .map(|i| {
+                let (next, cursors) = (&next, &cursors);
+                std::thread::Builder::new()
+                    .name(format!("usage-{i}"))
+                    .spawn_scoped(scope, move || {
+                        let mut results = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(name, sync)) = steps.get(index) else {
+                                break;
+                            };
+                            let step =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    sync(db, cursors)
+                                }))
+                                .unwrap_or_else(|_| {
+                                    Err(AppError::Message("同步线程异常退出".into()))
+                                });
+                            results.push((index, name, step));
+                        }
+                        results
+                    })
             })
             .collect();
-        let mut result = SessionSyncResult::default();
-        for (name, worker) in workers {
-            let step = match worker {
-                Ok(worker) => worker
-                    .join()
-                    .unwrap_or_else(|_| Err(AppError::Message("同步线程异常退出".into()))),
-                Err(error) => Err(AppError::Message(format!("无法启动同步线程: {error}"))),
-            };
-            merge_sync_step(&mut result, name, step);
+        let mut results = Vec::with_capacity(steps.len());
+        for worker in workers {
+            match worker {
+                Ok(handle) => match handle.join() {
+                    Ok(rows) => results.extend(rows),
+                    Err(_) => {
+                        report.collect("Lite", Err(AppError::Message("同步线程异常退出".into())))
+                    }
+                },
+                Err(e) => report.collect(
+                    "Lite",
+                    Err(AppError::Message(format!("无法启动同步线程: {e}"))),
+                ),
+            }
         }
-        result
+        results.sort_by_key(|(i, _, _)| *i);
+        for (_, name, step) in results {
+            report.collect(name, step);
+        }
+        report
     })
 }
 
+/// Read at most one bounded JSONL record. An oversized record fails this file
+/// without advancing past it. Other sources and files can continue.
+pub(crate) fn read_usage_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    const MAX_RECORD: u64 = 16 * 1024 * 1024;
+    let n = reader.take(MAX_RECORD + 1).read_until(b'\n', buf)?;
+    if n as u64 > MAX_RECORD {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "单条日志超过 16 MiB",
+        ));
+    }
+    Ok(n)
+}
+
 pub(crate) fn notify_sync_result(result: &SessionSyncResult) {
-    crate::usage_events::notify_sync_finished(result.imported, result.errors.len());
+    crate::usage_events::notify_sync_finished(result);
     if result.imported > 0 {
         crate::usage_events::notify_log_recorded();
     }
@@ -281,6 +362,13 @@ struct ParsedAssistantUsage {
     stop_reason: Option<String>,
     timestamp: Option<String>,
     session_id: Option<String>,
+}
+
+impl ParsedAssistantUsage {
+    fn created_at(&self) -> Option<i64> {
+        let seconds = parse_timestamp_millis(self.timestamp.as_deref()?)? / 1000;
+        (seconds > 0).then_some(seconds)
+    }
 }
 
 /// Claude 的逐轮覆盖优先于请求默认值；不读取当前配置或 thinking token 数。
@@ -328,8 +416,7 @@ fn backfill_claude_reasoning_effort(db: &Database, file_path: &Path) -> Result<(
     let mut efforts = HashMap::new();
     loop {
         buf.clear();
-        reader
-            .read_until(b'\n', &mut buf)
+        read_usage_line(&mut reader, &mut buf)
             .map_err(|e| AppError::Config(format!("读取 Claude 会话失败: {e}")))?;
         if buf.is_empty() {
             break;
@@ -386,6 +473,21 @@ pub(crate) fn parse_timestamp_millis(timestamp: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(timestamp)
         .ok()
         .map(|dt| dt.timestamp_millis())
+}
+
+/// The native clients emit RFC3339, epoch seconds or epoch milliseconds.
+/// Reject a missing timestamp instead of assigning the scan date or epoch.
+pub(crate) fn event_time_millis(value: &serde_json::Value) -> Option<i64> {
+    if let Some(ms) = value.as_str().and_then(parse_timestamp_millis) {
+        return (ms > 0).then_some(ms);
+    }
+    let n = value.as_i64().or_else(|| value.as_str()?.parse().ok())?;
+    let ms = match n {
+        1_000_000_000..=9_999_999_999 => n.checked_mul(1000)?,
+        1_000_000_000_000..=9_999_999_999_999 => n,
+        _ => return None,
+    };
+    chrono::DateTime::from_timestamp_millis(ms).map(|dt| dt.timestamp_millis())
 }
 
 /// 一行日志在对话链上的位置，只留估算请求耗时用得到的三样。
@@ -610,28 +712,8 @@ pub(crate) fn sync_claude_session_logs(
     cursors: &crate::services::session_usage::SyncCursors,
 ) -> Result<SessionSyncResult, AppError> {
     let projects_dir = get_claude_config_dir().join("projects");
-    if !projects_dir.exists() {
-        return Ok(SessionSyncResult {
-            imported: 0,
-            skipped: 0,
-            files_scanned: 0,
-            suspected_duplicates: 0,
-            deferred_files: 0,
-            errors: vec![],
-        });
-    }
-
-    let mut result = SessionSyncResult {
-        imported: 0,
-        skipped: 0,
-        files_scanned: 0,
-        suspected_duplicates: 0,
-        deferred_files: 0,
-        errors: vec![],
-    };
-
-    // 收集所有 .jsonl 文件
-    let jsonl_files = collect_jsonl_files(&projects_dir);
+    let mut result = SessionSyncResult::default();
+    let jsonl_files = collect_jsonl_files(&projects_dir, &mut result.errors);
 
     for file_path in &jsonl_files {
         result.files_scanned += 1;
@@ -651,14 +733,6 @@ pub(crate) fn sync_claude_session_logs(
                     );
                     log::warn!("[SESSION-SYNC] {msg}");
                     result.errors.push(msg);
-                }
-                if let Some(reason) = file_sync.pinned_rewrite {
-                    // 永久跳过（防已剪明细双算），不会有下轮重试——须让
-                    // 手动同步的用户看到，不能显示为无事发生的成功
-                    result.errors.push(format!(
-                        "{}: 检测到文件被外部{reason}，改写区间已跳过以防重复计数（不会再导入）",
-                        file_path.display()
-                    ));
                 }
             }
             Err(e) => {
@@ -681,6 +755,29 @@ pub(crate) fn sync_claude_session_logs(
     Ok(result)
 }
 
+// A missing optional subdirectory is normal. Do not turn I/O failures into
+// an apparently successful empty scan or discard other readable projects.
+pub(crate) fn scan_directory(dir: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                errors.push(format!("{}: {e}", dir.display()));
+            }
+            return Vec::new();
+        }
+    };
+    entries
+        .filter_map(|entry| match entry {
+            Ok(entry) => Some(entry.path()),
+            Err(e) => {
+                errors.push(format!("{}: {e}", dir.display()));
+                None
+            }
+        })
+        .collect()
+}
+
 /// 收集目录下所有 .jsonl 文件（含子 agent 文件）
 ///
 /// 扫描固定深度，不使用递归，避免死循环：
@@ -692,64 +789,38 @@ pub(crate) fn sync_claude_session_logs(
 /// agent 多嵌套一层 `workflows/wf_<ID>/`。漏掉这一层会让 Workflow 的 token
 /// 用量完全不计入统计；`journal.jsonl` 不含 `type=="assistant"` 行，解析时
 /// 会被 `sync_single_file` 天然跳过，因此这里无需按文件名过滤。
-fn collect_jsonl_files(projects_dir: &Path) -> Vec<PathBuf> {
+fn collect_jsonl_files(projects_dir: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
+    let is_jsonl = |p: &PathBuf| p.extension().is_some_and(|e| e == "jsonl");
     let mut files = Vec::new();
-
-    let entries = match fs::read_dir(projects_dir) {
-        Ok(e) => e,
-        Err(_) => return files,
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        // 每个项目目录下的 .jsonl 文件
-        if let Ok(sub_entries) = fs::read_dir(&path) {
-            for sub_entry in sub_entries.flatten() {
-                let sub_path = sub_entry.path();
-                if sub_path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                    // 主会话 JSONL 文件
-                    files.push(sub_path);
-                } else if sub_path.is_dir() {
-                    // 扫描子 agent 目录: 项目/SESSION_ID/subagents/*.jsonl
-                    let subagents_dir = sub_path.join("subagents");
-                    if subagents_dir.is_dir() {
-                        push_jsonl_children(&subagents_dir, &mut files);
-
-                        // 额外下探 Workflow 子 agent:
-                        // 项目/SESSION_ID/subagents/workflows/wf_<ID>/*.jsonl
-                        let workflows_dir = subagents_dir.join("workflows");
-                        if workflows_dir.is_dir() {
-                            if let Ok(wf_entries) = fs::read_dir(&workflows_dir) {
-                                for wf_entry in wf_entries.flatten() {
-                                    let wf_path = wf_entry.path();
-                                    if wf_path.is_dir() {
-                                        push_jsonl_children(&wf_path, &mut files);
-                                    }
-                                }
-                            }
+    for project in scan_directory(projects_dir, errors)
+        .into_iter()
+        .filter(|p| p.is_dir())
+    {
+        for path in scan_directory(&project, errors) {
+            if is_jsonl(&path) {
+                files.push(path);
+            } else if path.is_dir() {
+                let dir = path.join("subagents");
+                for child in scan_directory(&dir, errors) {
+                    if is_jsonl(&child) {
+                        files.push(child);
+                    } else if child.file_name().is_some_and(|n| n == "workflows") {
+                        for workflow in scan_directory(&child, errors)
+                            .into_iter()
+                            .filter(|p| p.is_dir())
+                        {
+                            files.extend(
+                                scan_directory(&workflow, errors)
+                                    .into_iter()
+                                    .filter(is_jsonl),
+                            );
                         }
                     }
                 }
             }
         }
     }
-
     files
-}
-
-/// 将 `dir` 下直接子层的所有 `.jsonl` 文件追加到 `files`（不递归）。
-fn push_jsonl_children(dir: &Path, files: &mut Vec<PathBuf>) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                files.push(path);
-            }
-        }
-    }
 }
 
 /// 单文件同步结果
@@ -765,17 +836,13 @@ struct ClaudeFileSync {
     /// 续读，但必须向上层报告：手动同步没有"下一轮"，静默返回会让用户
     /// 把未读完的文件当成同步成功。
     read_error: Option<String>,
-    /// 检测到外部截断/重写、游标已钉至当前 EOF（值为原因描述）。旧区间
-    /// 被永久跳过以防已剪明细双算——这不是 deferred（下轮不会重试），
-    /// 必须走 errors 上报让用户知道发生了不可恢复的跳过。
-    pinned_rewrite: Option<&'static str>,
 }
 
 /// 游标边界指纹覆盖的尾部字节数（与 Pi 的 `REVISION_TAIL_BYTES` 同值）。
 const TAIL_FINGERPRINT_BYTES: i64 = 4096;
 
 /// 游标边界前尾部字节的指纹。域标签防止与其他用途的哈希混淆。
-fn claude_tail_fingerprint(tail: &[u8]) -> i64 {
+pub(crate) fn claude_tail_fingerprint(tail: &[u8]) -> i64 {
     let mut hasher = Sha256::new();
     hasher.update(b"claude-session-tail-v1");
     hasher.update(tail);
@@ -787,7 +854,7 @@ fn claude_tail_fingerprint(tail: &[u8]) -> i64 {
 
 /// 读取 `end` 之前最多 [`TAIL_FINGERPRINT_BYTES`] 字节；返回后文件位置
 /// 恰好停在 `end`，增量路径可直接从这里继续读。
-fn read_tail_before(file: &mut fs::File, end: i64) -> Result<Vec<u8>, AppError> {
+pub(crate) fn read_tail_before(file: &mut fs::File, end: i64) -> Result<Vec<u8>, AppError> {
     let len = end.clamp(0, TAIL_FINGERPRINT_BYTES);
     let mut tail = vec![0u8; len as usize];
     file.seek(SeekFrom::Start((end - len) as u64))
@@ -822,10 +889,9 @@ fn push_committed_tail(tail_buf: &mut Vec<u8>, bytes: &[u8]) {
 /// bug 吞掉的历史行无法找回（无持久账本时与已剪条目不可区分，双算比
 /// 丢行更糟）。
 ///
-/// 同一双算风险决定了对非追加变化（Claude Code 正常路径纯追加，此情形
-/// 只来自外部干预）的处理：截断（游标超过文件大小）与重写（游标边界前
-/// 尾部指纹失配——同尺寸/更大的替换靠 size 检测不出来）都把游标钉到
-/// 当前 EOF、不重放任何旧区间，之后的追加恢复正常增量。
+/// Byte offsets are trusted only when the preceding tail matches. New archives
+/// have durable request receipts, so rewritten files can be replayed safely.
+/// Keep the conservative cursor for upgrades with unidentifiable old archives.
 fn sync_single_file(
     db: &Database,
     file_path: &Path,
@@ -848,18 +914,9 @@ fn sync_single_file(
         backfill_claude_reasoning_effort(db, file_path)?;
     }
 
-    // 文件未变化则跳过
-    if file_modified <= last_modified {
-        return Ok(ClaudeFileSync::default());
-    }
-
     let mut file =
         fs::File::open(file_path).map_err(|e| AppError::Config(format!("无法打开文件: {e}")))?;
 
-    // 非追加变化检测（仅字节游标路径）。检出后游标钉到当前 EOF、旧偏移
-    // 一概不重放（见函数文档：重放会把已剪明细双算进汇总）。指纹为 NULL
-    // （升级存量行转换后的首轮之前）时无从校验，按纯追加处理——这是旧
-    // 行号游标本就存在的暴露面，首轮写入后即有指纹。
     let mut chain = ChainNodes::new();
     let mut api_requests = ApiRequests::new();
     let mut timings: HashMap<String, MessageTiming> = HashMap::new();
@@ -877,35 +934,27 @@ fn sync_single_file(
                 (Some(seed), Some(expected)) => claude_tail_fingerprint(seed) != expected,
                 _ => false,
             };
-            if truncated || rewritten {
-                let reason = if truncated { "截断" } else { "重写" };
-                log::warn!(
-                    "[SESSION-SYNC] 文件被外部{reason}，游标钉至 EOF、不重放旧区间: {}",
-                    file_path.display()
-                );
-                let tail = read_tail_before(&mut file, file_size)?;
-                let fingerprint = claude_tail_fingerprint(&tail);
-                let conn = lock_conn!(db.conn);
-                update_claude_sync_state_on_conn(
-                    &conn,
-                    &file_path_str,
-                    file_modified,
-                    file_size,
-                    Some(fingerprint),
-                )?;
-                return Ok(ClaudeFileSync {
-                    pinned_rewrite: Some(reason),
-                    ..Default::default()
-                });
+            if !truncated
+                && !rewritten
+                && last_fingerprint.is_some()
+                && offset == file_size
+                && file_modified == last_modified
+            {
+                return Ok(ClaudeFileSync::default());
             }
-            read_chain_seed(&mut file, offset, CHAIN_SEED_BYTES, |value| {
-                record_chain_node(&mut chain, value);
-                record_api_request(&mut api_requests, value);
-                if let Some(msg_id) = assistant_message_id(value) {
-                    record_block_timing(&mut timings, value, msg_id);
-                }
-            })?;
-            (offset, 0, seed.unwrap_or_default())
+            if truncated || rewritten {
+                file.rewind().map_err(|e| AppError::io(file_path, e))?;
+                (0, 0, Vec::new())
+            } else {
+                read_chain_seed(&mut file, offset, CHAIN_SEED_BYTES, |value| {
+                    record_chain_node(&mut chain, value);
+                    record_api_request(&mut api_requests, value);
+                    if let Some(msg_id) = assistant_message_id(value) {
+                        record_block_timing(&mut timings, value, msg_id);
+                    }
+                })?;
+                (offset, 0, seed.unwrap_or_default())
+            }
         }
         // 旧行号游标：从头按行转换（下方转换段），tail 缓冲从空积累
         None => (
@@ -931,8 +980,7 @@ fn sync_single_file(
     let mut skipped_legacy_lines: i64 = 0;
     while skipped_legacy_lines < legacy_lines {
         buf.clear();
-        let read = reader
-            .read_until(b'\n', &mut buf)
+        let read = read_usage_line(&mut reader, &mut buf)
             .map_err(|e| AppError::Config(format!("转换旧行号游标失败: {e}")))?;
         if read == 0 {
             break;
@@ -943,19 +991,20 @@ fn sync_single_file(
     }
 
     let mut read_error: Option<String> = None;
+    let mut invalid_record = None;
     let mut messages = HashMap::<String, (ParsedAssistantUsage, Option<EstimatedTiming>)>::new();
     let mut current_session_id: Option<String> = None;
 
     loop {
         buf.clear();
-        let read = match reader.read_until(b'\n', &mut buf) {
+        let read = match read_usage_line(&mut reader, &mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
                 // IO 错误：已提交的部分照常入库；游标写旧 mtime 让下轮
                 // mtime 门放行、从 committed_offset 续读（见写入处）。
                 // 错误消息带回上层：手动同步没有下一轮，须让用户看到
-                read_error = Some(e.to_string());
+                read_error = Some(format!("偏移 {committed_offset}: {e}"));
                 break;
             }
         };
@@ -970,9 +1019,19 @@ fn sync_single_file(
             continue;
         }
 
-        let value: serde_json::Value = match serde_json::from_slice(&buf) {
+        let line = buf.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&buf);
+        let value: serde_json::Value = match serde_json::from_slice(line) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                // A partial tail is already deferred. Retain the old cursor for
+                // malformed committed lines, while importing healthy siblings.
+                if buf.ends_with(b"\n") {
+                    invalid_record.get_or_insert_with(|| {
+                        format!("偏移 {}: {e}", committed_offset - read as i64)
+                    });
+                }
+                continue;
+            }
         };
 
         // 提取 session ID (从 system 或首条消息)
@@ -996,9 +1055,27 @@ fn sync_single_file(
             None => continue,
         };
 
-        let msg_id = match message.get("id").and_then(|v| v.as_str()) {
+        let msg_id = match message
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.trim().is_empty())
+        {
             Some(id) => id.to_string(),
-            None => continue,
+            None => {
+                if message.get("usage").is_some_and(|u| {
+                    [
+                        "input_tokens",
+                        "output_tokens",
+                        "cache_read_input_tokens",
+                        "cache_creation_input_tokens",
+                    ]
+                    .iter()
+                    .any(|key| u[*key].as_u64().is_some_and(|n| n > 0))
+                }) {
+                    invalid_record.get_or_insert_with(|| "Claude 用量记录缺少消息 ID".to_owned());
+                }
+                continue;
+            }
         };
 
         record_block_timing(&mut timings, &value, &msg_id);
@@ -1046,6 +1123,11 @@ fn sync_single_file(
 
         // 各流式块共享请求设置；最终块缺字段时保留先前块的强度。
         if let Some((existing, _)) = messages.get_mut(&msg_id) {
+            if parsed.timestamp.is_none() {
+                parsed.timestamp.clone_from(&existing.timestamp);
+            } else if existing.timestamp.is_none() {
+                existing.timestamp.clone_from(&parsed.timestamp);
+            }
             if parsed.reasoning_effort.is_none() {
                 parsed.reasoning_effort = existing.reasoning_effort.clone();
             } else if existing.reasoning_effort.is_none() {
@@ -1095,6 +1177,11 @@ fn sync_single_file(
             || msg.cache_read_tokens > 0
             || msg.cache_creation_tokens > 0;
         if !has_billable_tokens {
+            return false;
+        }
+        if msg.created_at().is_none() {
+            invalid_record
+                .get_or_insert_with(|| format!("Claude 消息 {} 缺少有效时间", msg.message_id));
             return false;
         }
 
@@ -1169,15 +1256,14 @@ fn sync_single_file(
             Ok(SessionRowOutcome::Inserted | SessionRowOutcome::Updated) => imported += 1,
             Ok(SessionRowOutcome::Skipped) => skipped += 1,
             Err(e) => {
-                log::warn!("[SESSION-SYNC] 插入失败 ({}): {e}", msg.message_id);
-                skipped += 1;
+                return Err(AppError::Database(format!(
+                    "写入 Claude 请求 {request_id} 失败: {e}"
+                )))
             }
         }
     }
 
-    // 更新同步状态（字节游标）。读错误时盖旧 mtime 而非当前值：盖当前值
-    // 会让下轮在 mtime 门被跳过，未读完的完整行要等文件再次变化才有机会。
-    // incomplete_tail 无需此处理——半行补全必然伴随 append 抬高 mtime。
+    // An incomplete tail is retried even on coarse or regressing file clocks.
     let stamped_modified = if read_error.is_some() {
         last_modified
     } else {
@@ -1186,13 +1272,17 @@ fn sync_single_file(
     // tail_buf 始终恰好是 committed_offset 前的末段字节：增量路径以边界
     // seed 起始，之后只在游标推进（完整行）时追加
     let fingerprint = claude_tail_fingerprint(&tail_buf);
-    update_claude_sync_state_on_conn(
-        &tx,
-        &file_path_str,
-        stamped_modified,
-        committed_offset,
-        Some(fingerprint),
-    )?;
+    if let Some(error) = invalid_record {
+        read_error.get_or_insert(error);
+    } else {
+        update_claude_sync_state_on_conn(
+            &tx,
+            &file_path_str,
+            stamped_modified,
+            committed_offset,
+            Some(fingerprint),
+        )?;
+    }
     tx.commit()
         .map_err(|e| AppError::Database(format!("提交会话用量导入事务失败: {e}")))?;
 
@@ -1201,7 +1291,6 @@ fn sync_single_file(
         skipped,
         incomplete_tail,
         read_error,
-        pinned_rewrite: None,
     })
 }
 
@@ -1419,6 +1508,17 @@ impl SessionPricingCache {
     }
 }
 
+/// A zero amount is conclusive only after a rate was actually resolved.
+pub(crate) fn calculated_origin(priced: bool, total: &str) -> &'static str {
+    if !priced {
+        "unknown"
+    } else if total.parse::<Decimal>().is_ok_and(|d| d.is_zero()) {
+        "free"
+    } else {
+        "estimated"
+    }
+}
+
 /// 一条回复按定价算出来的五项成本：输入、输出、缓存读、缓存写、合计。
 fn session_costs(
     conn: &rusqlite::Connection,
@@ -1508,18 +1608,23 @@ fn refresh_session_log_entry_on_conn(
     }
 
     if !output_grew {
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE proxy_request_logs SET latency_ms = ?1, first_token_ms = ?2
              WHERE request_id = ?3",
-            rusqlite::params![latency_ms, first_token_ms, request_id],
-        )
+        )?
+        .execute(rusqlite::params![latency_ms, first_token_ms, request_id])
         .map_err(|e| AppError::Database(format!("更新会话日志耗时失败: {e}")))?;
         return Ok(SessionRowOutcome::Updated);
     }
 
     // 入库时用量还是中间值，对不上路由服务记的那一行；补全后对上了，说明这次
     // 请求路由服务已经记过，先前入库的这一行是重复的
-    if has_matching_proxy_usage_log(conn, dedup_key)? {
+    // A proxy may have matched a provisional token count. Only re-evaluate
+    // live pairs. Archived proxies can no longer be compared safely.
+    conn.prepare_cached("DELETE FROM usage_proxy_matches WHERE session_request_id=?1 AND
+        EXISTS(SELECT 1 FROM proxy_request_logs WHERE request_id=proxy_request_id AND data_source='proxy')")?
+        .execute([request_id])?;
+    if claim_matching_proxy(conn, request_id, dedup_key, msg.session_id.as_deref())? {
         conn.execute(
             "DELETE FROM proxy_request_logs WHERE request_id = ?1",
             [request_id],
@@ -1530,28 +1635,38 @@ fn refresh_session_log_entry_on_conn(
 
     let [input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost] =
         session_costs(conn, msg, pricing_cache);
-    conn.execute(
+    let origin = calculated_origin(
+        pricing_cache
+            .entries
+            .get(&msg.model)
+            .is_some_and(Option::is_some),
+        &total_cost,
+    );
+    conn.prepare_cached(
         "UPDATE proxy_request_logs SET
             input_tokens = ?1, output_tokens = ?2, cache_read_tokens = ?3,
             cache_creation_tokens = ?4, input_cost_usd = ?5, output_cost_usd = ?6,
             cache_read_cost_usd = ?7, cache_creation_cost_usd = ?8, total_cost_usd = ?9,
-            latency_ms = ?10, first_token_ms = ?11
+            latency_ms = ?10, first_token_ms = ?11, cache_creation_1h_tokens = ?13,
+            cost_origin = ?14
          WHERE request_id = ?12",
-        rusqlite::params![
-            msg.input_tokens,
-            msg.output_tokens,
-            msg.cache_read_tokens,
-            msg.cache_creation_tokens,
-            input_cost,
-            output_cost,
-            cache_read_cost,
-            cache_creation_cost,
-            total_cost,
-            latency_ms,
-            first_token_ms,
-            request_id,
-        ],
-    )
+    )?
+    .execute(rusqlite::params![
+        msg.input_tokens,
+        msg.output_tokens,
+        msg.cache_read_tokens,
+        msg.cache_creation_tokens,
+        input_cost,
+        output_cost,
+        cache_read_cost,
+        cache_creation_cost,
+        total_cost,
+        latency_ms,
+        first_token_ms,
+        request_id,
+        msg.cache_creation_1h_tokens,
+        origin,
+    ])
     .map_err(|e| AppError::Database(format!("补全会话日志失败: {e}")))?;
     Database::apply_session_peak_pricing(conn, request_id, &msg.model, None, None)?;
     Ok(SessionRowOutcome::Updated)
@@ -1570,19 +1685,8 @@ fn upsert_session_log_entry_on_conn(
     pricing_cache: &mut SessionPricingCache,
 ) -> Result<SessionRowOutcome, AppError> {
     let created_at = msg
-        .timestamp
-        .as_ref()
-        .and_then(|ts| {
-            chrono::DateTime::parse_from_rfc3339(ts)
-                .ok()
-                .map(|dt| dt.timestamp())
-        })
-        .unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0)
-        });
+        .created_at()
+        .ok_or_else(|| AppError::InvalidInput("Claude 消息缺少有效时间".into()))?;
 
     let dedup_key = DedupKey {
         app_type: "claude",
@@ -1605,22 +1709,29 @@ fn upsert_session_log_entry_on_conn(
             pricing_cache,
         );
     }
-    if has_matching_proxy_usage_log(conn, &dedup_key)? {
+    if claim_matching_proxy(conn, request_id, &dedup_key, msg.session_id.as_deref())? {
         return Ok(SessionRowOutcome::Skipped);
     }
 
     let [input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost] =
         session_costs(conn, msg, pricing_cache);
+    let origin = calculated_origin(
+        pricing_cache
+            .entries
+            .get(&msg.model)
+            .is_some_and(Option::is_some),
+        &total_cost,
+    );
 
-    let inserted_rows = conn
-        .execute(
+    let inserted_rows = conn.prepare_cached(
             "INSERT OR IGNORE INTO proxy_request_logs (
             request_id, provider_id, app_type, model, request_model,
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
-            provider_type, is_streaming, cost_multiplier, created_at, data_source, reasoning_effort
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+            provider_type, is_streaming, cost_multiplier, created_at, data_source, reasoning_effort, cache_creation_1h_tokens, cost_origin
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)"
+            )?.execute(
             rusqlite::params![
                 request_id,
                 "_session",         // provider_id: 标记为会话来源
@@ -1647,7 +1758,8 @@ fn upsert_session_log_entry_on_conn(
                 created_at,
                 "session_log",      // data_source
                 msg.reasoning_effort,
-            ],
+                msg.cache_creation_1h_tokens, origin,
+        ],
         )
         .map_err(|e| AppError::Database(format!("插入会话日志失败: {e}")))?;
     if inserted_rows > 0 {
@@ -1672,6 +1784,184 @@ fn find_model_pricing_for_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicitly_free_session_is_not_rebilled_after_a_price_change() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let model = "explicitly-free-fixture";
+        let msg = pricing_test_message(model);
+        {
+            let conn = lock_conn!(db.conn);
+            seed_test_pricing(&conn, model, 0);
+            upsert_session_log_entry_on_conn(
+                &conn,
+                "session:free",
+                &msg,
+                None,
+                &mut SessionPricingCache::default(),
+            )?;
+            seed_test_pricing(&conn, model, 2);
+        }
+        assert_eq!(db.backfill_missing_usage_costs()?, 0);
+        assert_eq!(
+            db.get_request_detail("session:free")?.unwrap().cost_origin,
+            "free"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn claude_immediate_late_and_archived_pricing_agree() -> Result<(), AppError> {
+        let model = "test-writes-1h";
+        let mut msg = pricing_test_message(model);
+        msg.timestamp = Some("2020-01-02T00:00:00Z".into());
+        let mut values = Vec::new();
+        for mode in 0..3 {
+            let db = Database::memory()?;
+            {
+                let conn = lock_conn!(db.conn);
+                if mode == 0 {
+                    seed_test_pricing(&conn, model, 1);
+                }
+                upsert_session_log_entry_on_conn(
+                    &conn,
+                    "session:cost",
+                    &msg,
+                    None,
+                    &mut SessionPricingCache::default(),
+                )?;
+            }
+            let detail = db.get_request_detail("session:cost")?.unwrap();
+            assert_eq!(detail.cache_creation_1h_tokens, 2);
+            if mode == 2 {
+                assert_eq!(db.rollup_and_prune(30)?, 1);
+                assert!(db.get_request_detail("session:cost")?.is_none());
+            }
+            let before = db.get_usage_summary(None, None, None, None, None)?;
+            assert_eq!(
+                (
+                    before.estimated_requests,
+                    before.unpriced_requests,
+                    before.legacy_cost_requests
+                ),
+                if mode == 0 { (1, 0, 0) } else { (0, 1, 0) }
+            );
+            if mode > 0 {
+                seed_test_pricing(&lock_conn!(db.conn), model, 1);
+                assert_eq!(db.backfill_missing_usage_costs_for_model(model)?, 1);
+            }
+            assert_eq!(db.backfill_missing_usage_costs()?, 0);
+            let by_app = db.get_usage_summary_by_app(None, None, None, None)?;
+            assert_eq!(by_app.len(), 1);
+            let after = &by_app[0].summary;
+            assert_eq!(
+                (
+                    after.estimated_requests,
+                    after.unpriced_requests,
+                    after.legacy_cost_requests
+                ),
+                (1, 0, 0)
+            );
+            let sql = if mode == 2 {
+                "SELECT total_cost_usd FROM usage_daily_rollups"
+            } else {
+                "SELECT total_cost_usd FROM proxy_request_logs"
+            };
+            let value = lock_conn!(db.conn).query_row(sql, [], |r| r.get::<_, String>(0))?;
+            values.push(value.parse::<Decimal>().unwrap());
+        }
+        // (100 + 40 + 30 + 4 * (3 + 1.6 * 2)) per million.
+        assert_eq!(values, [Decimal::new(1948, 7); 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn claude_corrupt_rows_never_date_usage_to_now_or_advance_past_a_repair() -> Result<(), AppError>
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.jsonl");
+        let first = assistant_line("first", 5);
+        let last = assistant_line("last", 6);
+        let middle = assistant_line("mid", 9);
+        for bad in [
+            "{bad".to_owned(),
+            middle.replace("2026-06-07T13:01:23Z", "bad"),
+            middle.replace("\"mid\"", "\"\""),
+        ] {
+            let db = Database::memory()?;
+            fs::write(&file, format!("{first}\n{bad}\n{last}\n")).unwrap();
+            let scan = sync_with_cursor(&db, &file)?;
+            assert!(scan.read_error.is_some());
+            assert_eq!(scan.imported, 2);
+            assert_eq!(byte_cursor(&db, &file), None);
+            assert_eq!(sync_with_cursor(&db, &file)?.imported, 0);
+            fs::write(&file, format!("{first}\n{middle}\n{last}\n")).unwrap();
+            assert_eq!(sync_with_cursor(&db, &file)?.imported, 1);
+            assert_eq!(sync_with_cursor(&db, &file)?.imported, 0);
+            assert_eq!(
+                db.get_usage_summary(None, None, None, None, None)?
+                    .total_requests,
+                3
+            );
+        }
+        let mut errors = Vec::new();
+        assert!(collect_jsonl_files(&file, &mut errors).is_empty());
+        assert_eq!(errors.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn claude_failed_row_rolls_back_file_and_cursor_for_retry() -> Result<(), AppError> {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.jsonl");
+        let lines = (1..=3)
+            .map(|i| assistant_line(&format!("msg{i}"), i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, format!("{lines}\n")).unwrap();
+        for n in 1..=3 {
+            let db = Database::memory()?;
+            lock_conn!(db.conn).execute_batch(&format!("CREATE TRIGGER fail BEFORE INSERT ON proxy_request_logs WHEN NEW.output_tokens={n} BEGIN SELECT RAISE(ABORT,'fail'); END;"))?;
+            assert!(sync_with_cursor(&db, &path).is_err());
+            assert_eq!(byte_cursor(&db, &path), None);
+            lock_conn!(db.conn).execute_batch("DROP TRIGGER fail")?;
+            assert_eq!(sync_with_cursor(&db, &path)?.imported, 3);
+            assert_eq!(sync_with_cursor(&db, &path)?.imported, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn claude_append_keeps_original_clock_and_rename_after_archive_does_not_rebill(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.jsonl");
+        append_lines(&path, &[assistant_line("a", 1)]);
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(sync_with_cursor(&db, &path)?.imported, 1);
+        append_lines(&path, &[assistant_line("b", 2)]);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_eq!(sync_with_cursor(&db, &path)?.imported, 1);
+        lock_conn!(db.conn).execute("UPDATE proxy_request_logs SET created_at=100000", [])?;
+        assert_eq!(db.rollup_and_prune(30)?, 2);
+        let moved = tmp.path().join("moved.jsonl");
+        fs::rename(&path, &moved).unwrap();
+        assert_eq!(sync_with_cursor(&db, &moved)?.imported, 0);
+        append_lines(&moved, &[assistant_line("c", 3)]);
+        assert_eq!(sync_with_cursor(&db, &moved)?.imported, 1);
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)?
+                .total_requests,
+            3
+        );
+        Ok(())
+    }
 
     fn pricing_test_message(model: &str) -> ParsedAssistantUsage {
         ParsedAssistantUsage {
@@ -1747,7 +2037,7 @@ mod tests {
         }
         let db = Database::memory().unwrap();
         update_sync_state(&db, "seed", 1, 1).unwrap();
-        let result = run_sync_steps(
+        let ScanReport { result, issues } = run_sync_steps(
             &db,
             &[
                 ("a", scanner),
@@ -1755,12 +2045,97 @@ mod tests {
                 ("broken", |_, _| {
                     Err(AppError::Message("fixture failure".into()))
                 }),
+                ("incomplete", |_, _| {
+                    Ok(SessionSyncResult {
+                        deferred_files: 1,
+                        ..Default::default()
+                    })
+                }),
             ],
+            4,
         );
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].source, "broken");
+        assert!(issues[0]
+            .first_error
+            .as_ref()
+            .unwrap()
+            .contains("fixture failure"));
+        assert_eq!(issues[1].deferred_files, 1);
+        assert!(issues[1].first_error.is_none());
         assert_eq!(result.imported, 4);
         assert_eq!(result.files_scanned, 2);
         assert_eq!(result.errors.len(), 1);
         assert!(result.errors[0].contains("broken"));
+    }
+
+    /// Synthetic workloads use the real JSONL reader, shared SQLite writer,
+    /// and cursor fast path. Set CC_LITE_PROFILE_ROWS for a larger local run.
+    #[test]
+    fn worker_limit_bounds_parallel_reads_and_replays_each_file_once() -> Result<(), AppError> {
+        use std::sync::atomic::AtomicUsize;
+        static INDEX: AtomicUsize = AtomicUsize::new(0);
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        const FILES: usize = 18;
+        fn scan(db: &Database, cursors: &SyncCursors) -> Result<SessionSyncResult, AppError> {
+            let index = INDEX.fetch_add(1, Ordering::SeqCst);
+            let (path, cursor) = cursors.iter().nth(index).expect("one task per file");
+            let active = ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
+            PEAK.fetch_max(active, Ordering::SeqCst);
+            let outcome = sync_single_file(db, Path::new(path), Some(cursor));
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            let file = outcome?;
+            assert!(file.read_error.is_none() && !file.incomplete_tail);
+            Ok(SessionSyncResult {
+                imported: file.imported,
+                files_scanned: 1,
+                ..Default::default()
+            })
+        }
+        let per_file = std::env::var("CC_LITE_PROFILE_ROWS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(FILES * 2)
+            .div_ceil(FILES);
+        let limit = std::env::var("CC_LITE_PROFILE_WORKERS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, FILES);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::memory()?;
+        for i in 0..FILES {
+            let path = dir
+                .path()
+                .join(format!("directory-{i}"))
+                .join("session.jsonl");
+            fs::create_dir(path.parent().unwrap()).unwrap();
+            let mut lines = String::new();
+            for n in 0..per_file {
+                lines.push_str(&assistant_line(&format!("msg_{i}_{n}"), n as u32 + 1));
+                lines.push('\n');
+            }
+            fs::write(&path, lines).unwrap();
+            update_sync_state(&db, &path.to_string_lossy(), 0, 0)?;
+        }
+        let tasks: [SyncStep; FILES] = [("Claude", scan); FILES];
+        for expected in [FILES * per_file, 0] {
+            INDEX.store(0, Ordering::SeqCst);
+            PEAK.store(0, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            let report = run_sync_steps(&db, &tasks, limit);
+            let peak = PEAK.load(Ordering::SeqCst);
+            println!(
+                "worker limit {limit} peak {peak} rows {expected} time {:?}",
+                started.elapsed()
+            );
+            assert!((1..=limit).contains(&peak));
+            assert!(report.issues.is_empty(), "{:?}", report.issues);
+            assert_eq!(report.result.files_scanned, FILES as u32);
+            assert_eq!(report.result.imported, expected as u32);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1771,10 +2146,12 @@ mod tests {
             .unwrap()
             .execute("DROP TABLE session_log_sync", [])
             .unwrap();
-        let result = run_sync_steps(
+        let ScanReport { result, issues } = run_sync_steps(
             &db,
             &[("must not run", |_, _| panic!("cursor load failed"))],
+            4,
         );
+        assert_eq!(issues[0].source, "SQLite");
         assert_eq!(result.imported, 0);
         assert_eq!(result.errors.len(), 1);
         assert!(result.errors[0].contains("预取同步游标失败"));
@@ -2148,7 +2525,7 @@ mod tests {
         fs::write(project.join("main.jsonl"), "{}").unwrap();
         fs::write(subagents_dir.join("agent-abc.jsonl"), "{}").unwrap();
 
-        let files = collect_jsonl_files(&tmp);
+        let files = collect_jsonl_files(&tmp, &mut Vec::new());
         assert_eq!(files.len(), 2);
         let paths: Vec<String> = files
             .iter()
@@ -2177,7 +2554,7 @@ mod tests {
         // journal.jsonl 也会被收集，但解析时因无 assistant 行而产出 0 条
         fs::write(wf_dir.join("journal.jsonl"), "{}").unwrap();
 
-        let files = collect_jsonl_files(&tmp);
+        let files = collect_jsonl_files(&tmp, &mut Vec::new());
         let paths: Vec<String> = files
             .iter()
             .map(|p| p.to_string_lossy().to_string())
@@ -2451,12 +2828,7 @@ mod tests {
     }
 
     #[test]
-    fn test_truncated_file_pins_cursor_at_eof_without_replay() -> Result<(), AppError> {
-        // 文件被外部截断（游标超过新大小）：游标钉到当前 EOF、不重放旧
-        // 区间。关键场景：明细已被 rollup_and_prune 剪掉（这里导入后删掉
-        // 模拟），request_id 去重失明——若回退从头重扫，截断文件里残留的
-        // msg_a 会重导并在下次 rollup 二次累加。代价（刻意）：msg_a 也
-        // 不再重放，丢行优于双算
+    fn truncated_file_replays_without_rebilling_archived_rows() -> Result<(), AppError> {
         let db = Database::memory()?;
         let tmp = std::env::temp_dir().join(format!("cc-switch-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
@@ -2472,28 +2844,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sync_with_cursor(&db, &file)?.imported, 2);
-
-        // 模拟 rollup 剪掉明细
-        {
-            let conn = lock_conn!(db.conn);
-            conn.execute("DELETE FROM proxy_request_logs", [])?;
-        }
+        lock_conn!(db.conn).execute("UPDATE proxy_request_logs SET created_at=100000", [])?;
+        assert_eq!(db.rollup_and_prune(30)?, 2);
 
         fs::write(&file, format!("{}\n", assistant_line("msg_a", 5))).unwrap();
         bump_mtime(&file);
         let rescan = sync_with_cursor(&db, &file)?;
         assert_eq!(
             (rescan.imported, rescan.skipped),
-            (0, 0),
-            "截断后不重放任何旧区间"
-        );
-        assert_eq!(
-            rescan.pinned_rewrite,
-            Some("截断"),
-            "永久跳过必须上报，不得静默成功"
+            (0, 1),
+            "截断后从头核对但不重复导入已归档请求"
         );
         let size = fs::metadata(&file).unwrap().len() as i64;
-        assert_eq!(byte_cursor(&db, &file), Some(size), "游标钉在当前 EOF");
+        assert_eq!(
+            byte_cursor(&db, &file),
+            Some(size),
+            "重读后游标应指向新文件末尾"
+        );
         {
             let conn = lock_conn!(db.conn);
             let rows: i64 =
@@ -2501,7 +2868,7 @@ mod tests {
             assert_eq!(rows, 0, "已剪明细不得被重导");
         }
 
-        // 钉住后追加恢复正常增量
+        // 改写后继续增量读取
         let mut content = fs::read(&file).unwrap();
         content.extend_from_slice(format!("{}\n", assistant_line("msg_c", 7)).as_bytes());
         fs::write(&file, &content).unwrap();
@@ -2515,9 +2882,7 @@ mod tests {
 
     #[test]
     fn test_same_size_rewrite_detected_by_tail_fingerprint() -> Result<(), AppError> {
-        // 同尺寸重写靠 size 检测不出来（游标仍在范围内），只有游标边界前
-        // 的尾部指纹能发现。检出后同样钉 EOF 不重放：重写内容里可能混着
-        // 已剪的旧事件，从旧偏移切入或回头重扫都会双算
+        // A same-size replacement with a new ID is now recoverable.
         let db = Database::memory()?;
         let tmp = std::env::temp_dir().join(format!("cc-switch-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
@@ -2536,16 +2901,7 @@ mod tests {
             "前置条件：重写后文件大小不变"
         );
         let rescan = sync_with_cursor(&db, &file)?;
-        assert_eq!(
-            (rescan.imported, rescan.skipped),
-            (0, 0),
-            "指纹失配后不重放重写内容"
-        );
-        assert_eq!(
-            rescan.pinned_rewrite,
-            Some("重写"),
-            "永久跳过必须上报，不得静默成功"
-        );
+        assert_eq!((rescan.imported, rescan.skipped), (1, 0), "重写后补录新 ID");
         {
             let conn = lock_conn!(db.conn);
             let msg_x_rows: i64 = conn.query_row(
@@ -2556,7 +2912,7 @@ mod tests {
                 )],
                 |row| row.get(0),
             )?;
-            assert_eq!(msg_x_rows, 0, "重写内容不得入库");
+            assert_eq!(msg_x_rows, 1, "新 ID 只应入库一次");
         }
         assert_eq!(byte_cursor(&db, &file), Some(original_size));
 

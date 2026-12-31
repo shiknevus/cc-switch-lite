@@ -34,11 +34,11 @@ import {
 } from "@/types/usage";
 import {
   usageKeys,
-  useModelStats,
-  useProviderStats,
+  useUsageFilterOptions,
   useSessionUsageLastSync,
-  useUsageSummaryByApp,
 } from "@/lib/query/usage";
+import { syncOutcome } from "@/lib/syncStatus";
+import { QueryNotice } from "./QueryNotice";
 import { useUsageEventBridge } from "@/hooks/useUsageEventBridge";
 import { useUsageAutoRefresh } from "@/hooks/useUsageAutoRefresh";
 import { usageApi } from "@/lib/api/usage";
@@ -101,17 +101,6 @@ const REMEMBERED_RANGE_PRESETS: UsageRangePreset[] = [
   "30d",
   "all",
 ];
-
-/**
- * 手动「立即同步」的时间，离开页面再回来也还在。后端也会记下最近一次扫描（后台定时和
- * 手动都算）完成的时间，页头取两者中较新的；这里留着是为了点完同步立刻显示「刚刚」。
- */
-let lastManualSessionSyncAt: number | null = null;
-
-/** 测试用：重置模块级的上次同步时间。 */
-export function resetUsageSyncClockForTests() {
-  lastManualSessionSyncAt = null;
-}
 
 /** 容器宽度（ResizeObserver）；测量不到（jsdom）时返回 0。 */
 function useContainerWidth<T extends HTMLElement>() {
@@ -238,6 +227,8 @@ interface UsageDashboardProps {
   ) => Promise<boolean> | boolean | void;
   /** 随系统启动自动运行 */
   launchOnStartup?: boolean;
+  startupDisabled?: boolean;
+  startupError?: string;
   onLaunchOnStartupChange?: (
     next: boolean,
   ) => Promise<boolean> | boolean | void;
@@ -276,6 +267,8 @@ export function UsageDashboard({
   minimizeToTrayOnClose = true,
   onMinimizeToTrayOnCloseChange,
   launchOnStartup = false,
+  startupDisabled,
+  startupError,
   onLaunchOnStartupChange,
   silentStartup = false,
   onSilentStartupChange,
@@ -335,12 +328,9 @@ export function UsageDashboard({
   const [showRebuildAgyConfirm, setShowRebuildAgyConfirm] = useState(false);
   const [rebuildingAgy, setRebuildingAgy] = useState(false);
   const [syncingSession, setSyncingSession] = useState(false);
-  const [lastManualSyncAt, setLastManualSyncAt] = useState(
-    lastManualSessionSyncAt,
-  );
-  const { data: lastScanAt } = useSessionUsageLastSync({
-    refetchInterval: false,
-  });
+  const scanQuery = useSessionUsageLastSync({ refetchInterval: false });
+  const lastScan = scanQuery.data;
+  const scan = lastScan && syncOutcome(lastScan);
   const { syncSessionUsage } = useUsageAutoRefresh({
     refreshIntervalMs,
     sessionAutoSyncEnabled,
@@ -348,7 +338,7 @@ export function UsageDashboard({
     // 预设范围和「结束于现在」的自定义范围都随时间移动，没有新用量也要定时重算
     rollingRange: range.preset !== "custom" || !!range.liveEndTime,
   });
-  const lastSyncAt = Math.max(lastManualSyncAt ?? 0, lastScanAt ?? 0) || null;
+  const lastSyncAt = lastScan?.lastCompletedAt ?? null;
   const [containerRef, measuredWidth] = useContainerWidth<HTMLDivElement>();
 
   // 测量不到（测试环境）按宽窗口排
@@ -455,15 +445,10 @@ export function UsageDashboard({
     try {
       const result = await syncSessionUsage();
       await queryClient.invalidateQueries({ queryKey: usageKeys.all });
-      lastManualSessionSyncAt = Date.now();
-      setLastManualSyncAt(lastManualSessionSyncAt);
-      const message = t("usage.sessionSync.syncCompleted", {
-        imported: result.imported,
-        files: result.filesScanned,
-        errors: result.errors.length,
-      });
-      if (result.errors.length > 0) {
-        toast.warning(message);
+      const outcome = syncOutcome(result);
+      const message = t(outcome.key, outcome.values);
+      if (outcome.warning) {
+        toast.warning(message, { description: result.errors[0] });
       } else {
         toast.success(message);
       }
@@ -496,28 +481,13 @@ export function UsageDashboard({
   // 筛选下拉的选项池：供应商列表只跟应用/时间范围走（不受自身选中值影响），
   // 模型列表随所选供应商级联。所有查询（含子组件）都不轮询：会话用量由
   // 后端统一按间隔导入，导入或路由写入后由 useUsageEventBridge 刷新。
-  const refetch = {
-    refetchInterval: false as const,
-  };
-  const { data: providerOptionsData } = useProviderStats(
-    range,
-    { appType },
-    refetch,
-  );
-  const { data: modelOptionsData } = useModelStats(
-    range,
-    { appType, providerName },
-    refetch,
-  );
-  // Use the full scan history, independent of the applied filters. A quiet day
-  // or selecting one provider must not remove the other detected apps.
-  const { data: appHistory } = useUsageSummaryByApp(
-    { preset: "all" },
-    undefined,
-    refetch,
-  );
+  const optionsQuery = useUsageFilterOptions(range, { appType, providerName });
+  const appHistory = optionsQuery.data?.apps;
+  const providerOptionsData = optionsQuery.data?.providers;
+  const modelOptionsData = optionsQuery.data?.models;
+
   const detectedApps = useMemo(() => {
-    const seen = new Set(appHistory?.map(({ appType }) => appType));
+    const seen = new Set(appHistory);
     return KNOWN_APP_TYPES.filter((app) => seen.has(app));
   }, [appHistory]);
   const isEmpty = appHistory?.length === 0;
@@ -531,14 +501,7 @@ export function UsageDashboard({
   }, [appHistory, appType, detectedApps]);
 
   const providerOptions = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const stat of providerOptionsData ?? []) {
-      counts.set(
-        stat.providerName,
-        (counts.get(stat.providerName) ?? 0) + stat.requestCount,
-      );
-    }
-    // 数据刷新后选中项可能掉出列表（如改了时间范围）；补回去保证用户看得见、能清除
+    const counts = new Map(Object.entries(providerOptionsData ?? {}));
     if (providerName && !counts.has(providerName)) counts.set(providerName, 0);
     return Array.from(counts, ([name, count]) => ({ name, count })).sort(
       (a, b) => b.count - a.count,
@@ -546,10 +509,7 @@ export function UsageDashboard({
   }, [providerOptionsData, providerName]);
 
   const modelOptions = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const stat of modelOptionsData ?? []) {
-      counts.set(stat.model, (counts.get(stat.model) ?? 0) + stat.requestCount);
-    }
+    const counts = new Map(Object.entries(modelOptionsData ?? {}));
     if (model && !counts.has(model)) counts.set(model, 0);
     return Array.from(counts, ([name, count]) => ({ name, count })).sort(
       (a, b) => b.count - a.count,
@@ -898,6 +858,8 @@ export function UsageDashboard({
                 value={minimizeToTrayOnClose}
                 onChange={(next) => void onMinimizeToTrayOnCloseChange(next)}
                 launchOnStartup={launchOnStartup}
+                startupDisabled={startupDisabled}
+                startupError={startupError}
                 onLaunchOnStartupChange={(next) =>
                   void onLaunchOnStartupChange?.(next)
                 }
@@ -1020,6 +982,18 @@ export function UsageDashboard({
         actions={headerActions}
       />
       {filterRow}
+      <QueryNotice query={optionsQuery} />
+      <QueryNotice query={scanQuery} />
+      {optionsQuery.data?.partialArchive && (
+        <p role="status" className="px-6 pb-2 text-caption text-warning-text">
+          {t("usage.partialArchive")}
+        </p>
+      )}
+      {scan?.warning && (
+        <p role="status" className="px-6 pb-2 text-caption text-warning-text">
+          {t(scan.key, scan.values)}
+        </p>
+      )}
       {body}
 
       <RequestDetailPanel

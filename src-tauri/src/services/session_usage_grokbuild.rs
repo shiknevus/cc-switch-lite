@@ -1388,7 +1388,7 @@ fn insert_grok_session_entry_on_conn(
     // 万一撞上非本导入器的行也绝不改写它。
     // input_token_semantics 显式写 TOTAL——xAI 口径 inputTokens 含 cache read，
     // 与代理路径的 grokbuild 行（logger）保持同一语义，勿依赖列默认值。
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO proxy_request_logs (
             request_id, provider_id, app_type, model, request_model,
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
@@ -1413,7 +1413,8 @@ fn insert_grok_session_entry_on_conn(
            OR output_tokens != excluded.output_tokens
            OR cache_read_tokens != excluded.cache_read_tokens
            OR latency_ms != excluded.latency_ms
-           OR model != excluded.model)",
+           OR model != excluded.model)"
+        )?.execute(
         rusqlite::params![
             request_id,
             "_grok_session",     // provider_id

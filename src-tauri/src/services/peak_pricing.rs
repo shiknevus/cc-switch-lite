@@ -708,7 +708,7 @@ base_url = "{base_url}"
             );
             insert("other", "glm-5", "2026-12-21T10:00:00+08:00");
             conn.execute(
-                "UPDATE proxy_request_logs SET total_cost_usd = '0' WHERE request_id = 'unpriced'",
+                "UPDATE proxy_request_logs SET total_cost_usd = '0', cost_origin='unknown' WHERE request_id = 'unpriced'",
                 [],
             )?;
             // 补全时供应商已经删了，仍按入库时的档位

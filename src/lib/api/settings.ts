@@ -6,7 +6,7 @@ export const settingsApi = {
     return await invoke("get_settings");
   },
 
-  async save(settings: Settings): Promise<boolean> {
+  async save(settings: Partial<Settings>): Promise<Settings> {
     return await invoke("save_settings", { settings });
   },
 
@@ -14,7 +14,7 @@ export const settingsApi = {
     return await invoke("open_app_config_dir");
   },
 
-  async setAutoLaunch(enabled: boolean, silent: boolean): Promise<boolean> {
+  async setAutoLaunch(enabled: boolean, silent: boolean): Promise<Settings> {
     return await invoke("set_auto_launch", { enabled, silent });
   },
 

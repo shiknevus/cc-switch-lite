@@ -1,8 +1,7 @@
-import { emit, emitTo } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { focusManager } from "@tanstack/react-query";
+import { focusManager, useQuery } from "@tanstack/react-query";
 import { UsageDashboard } from "@/components/usage/UsageDashboard";
 import { ThemeProvider, useTheme } from "@/components/theme-provider";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -16,13 +15,12 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { syncLanguageFromSettings } from "@/i18n";
 import { settingsApi } from "@/lib/api/settings";
 import { toast } from "@/lib/toast";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { WindowControlsContext } from "@/components/shell/AppPageHeader";
 import { WindowControls } from "@/components/shell/WindowControls";
-import { queryClient, settingsKeys } from "@/lib/query";
+import { acceptSettings, queryClient, settingsKeys } from "@/lib/query";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
 import { hasUnsavedChanges } from "@/lib/unsavedChanges";
 
@@ -42,9 +40,12 @@ function Dashboard() {
   const { theme, setTheme } = useTheme();
   const { settings, autoSaveSettings } = useSettings();
 
-  useTauriEvent("float-bar-status-changed", () => {
-    void queryClient.invalidateQueries({ queryKey: settingsKeys.all });
+  const startup = useQuery({
+    queryKey: ["system-startup"],
+    queryFn: settingsApi.getAutoLaunchStatus,
+    staleTime: 0,
   });
+  const [updatingStartup, setUpdatingStartup] = useState(false);
 
   const [parked, setParked] = useState(false);
   useTauriEvent<boolean>("main-window-parked", (hidden) => {
@@ -80,47 +81,26 @@ function Dashboard() {
   }, [settings?.theme]);
 
   const applyAutoLaunch = async (enabled: boolean, silent: boolean) => {
-    const previousEnabled = settings?.launchOnStartup ?? false;
-    const previousSilent = settings?.silentStartup ?? false;
+    if (updatingStartup || !settings || startup.data === undefined || startup.isError) return;
+    setUpdatingStartup(true);
     try {
-      await settingsApi.setAutoLaunch(enabled, silent);
+      const current = await settingsApi.setAutoLaunch(enabled, silent);
+      acceptSettings(current);
+      queryClient.setQueryData(["system-startup"], enabled);
     } catch (error) {
-      toast.error(
-        t("settings.autoLaunchFailed", {
-          defaultValue: "设置开机自启失败：{{error}}",
-          error: extractErrorMessage(error),
-        }),
-      );
-      return;
-    }
-    const saved = await autoSaveSettings({
-      launchOnStartup: enabled,
-      silentStartup: silent,
-    });
-    if (!saved) {
-      try {
-        await settingsApi.setAutoLaunch(previousEnabled, previousSilent);
-      } catch (rollbackError) {
-        console.error(
-          "Failed to roll back auto-launch after settings persistence failure",
-          rollbackError,
-        );
-      }
+      toast.error(t("settings.autoLaunchFailed", { error: extractErrorMessage(error) }));
+      await startup.refetch();
+    } finally {
+      setUpdatingStartup(false);
     }
   };
 
   const handleLanguageChange = async (lang: string) => {
-    if (lang === i18n.language) return;
-    syncLanguageFromSettings(lang);
-    await i18n.changeLanguage(lang);
-    void autoSaveSettings({ language: lang });
-    void emit("app-language-changed", { language: lang });
-    void emitTo("float_bar", "app-language-changed", { language: lang });
+    if (lang !== i18n.language) await autoSaveSettings({ language: lang });
   };
 
   const cycleTheme = () => {
     const nextTheme = theme === "dark" ? "light" : theme === "light" ? "system" : "dark";
-    setTheme(nextTheme);
     void autoSaveSettings({ theme: nextTheme });
   };
 
@@ -128,7 +108,7 @@ function Dashboard() {
     try {
       await invoke<boolean>("toggle_float_bar");
     } catch (e) {
-      console.debug("Toggle float bar error:", e);
+      toast.error(extractErrorMessage(e));
     }
   };
 
@@ -225,17 +205,15 @@ function Dashboard() {
             onMinimizeToTrayOnCloseChange={(minimizeToTrayOnClose) => {
               return autoSaveSettings({ minimizeToTrayOnClose });
             }}
-            launchOnStartup={settings?.launchOnStartup ?? false}
+            launchOnStartup={startup.data ?? false}
+            startupDisabled={!settings || updatingStartup || startup.data === undefined || startup.isError}
+            startupError={startup.isError ? extractErrorMessage(startup.error) : undefined}
             onLaunchOnStartupChange={(launchOnStartup) => {
               void applyAutoLaunch(launchOnStartup, settings?.silentStartup ?? false);
             }}
             silentStartup={settings?.silentStartup ?? false}
             onSilentStartupChange={(silentStartup) => {
-              if (settings?.launchOnStartup) {
-                void applyAutoLaunch(true, silentStartup);
-              } else {
-                void autoSaveSettings({ silentStartup });
-              }
+              if (startup.data) void applyAutoLaunch(true, silentStartup);
             }}
             floatBarEnabled={settings?.floatBarEnabled ?? true}
             onFloatBarEnabledChange={async (next) => {
@@ -243,20 +221,18 @@ function Dashboard() {
                 await invoke("toggle_float_bar", { enabled: next });
                 return true;
               } catch (error) {
-                console.debug("Float bar toggle error:", error);
+                toast.error(extractErrorMessage(error));
                 return false;
               }
             }}
             floatBarAutoHide={settings?.floatBarAutoHide ?? true}
             onFloatBarAutoHideChange={async (next) => {
               const saved = await autoSaveSettings({ floatBarAutoHide: next });
-              if (saved) void emitTo("float_bar", "float-bar-settings-changed");
               return saved;
             }}
             usageDisplay={settings?.usageDisplay}
             onUsageDisplayChange={async (usageDisplay) => {
               const saved = await autoSaveSettings({ usageDisplay });
-              if (saved) void emitTo("float_bar", "float-bar-settings-changed");
               return saved;
             }}
             headerExtraActions={extraActions}

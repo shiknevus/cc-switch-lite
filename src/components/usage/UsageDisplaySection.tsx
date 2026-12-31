@@ -187,7 +187,7 @@ export function UsageDisplaySection({
   useEffect(() => setTodayItems(savedTodayItems), [savedTodayKey]);
 
   const save = (next: Partial<UsageDisplaySettings>) =>
-    onChange({ ...value, ...next });
+    onChange(next);
 
   const toggleTodayItem = async (item: SidebarTodayItem) => {
     // 按菜单顺序存，侧栏上也按这个顺序排
@@ -250,7 +250,7 @@ export function UsageDisplaySection({
     // 没改就不写：没动过的预置汇率不落进设置文件，以后调整预置值还能跟上
     if (parsed === rate) return;
     void save({
-      exchangeRates: { ...value?.exchangeRates, [currency]: parsed },
+      exchangeRates: { [currency]: parsed },
     });
   };
 

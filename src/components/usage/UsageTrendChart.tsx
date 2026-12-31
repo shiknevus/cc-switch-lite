@@ -11,6 +11,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { QueryNotice } from "./QueryNotice";
 import { useUsageTrends } from "@/lib/query/usage";
 import { Loader2 } from "lucide-react";
 import {
@@ -41,6 +42,8 @@ interface UsageTrendChartProps {
 export interface UsageTrendStatLike {
   date: string;
   requestCount?: number;
+  totalTokens: number;
+  partialArchive?: boolean;
   totalInputTokens: number;
   totalOutputTokens: number;
   totalCacheCreationTokens: number;
@@ -62,9 +65,9 @@ export interface UsageTrendChartPoint {
   cacheCreationTokens: number;
   cacheReadTokens: number;
   /** 请求数（「请求」指标） */
-  requests: number;
+  requests: number | null;
   /** 真实消耗 Tokens = 新增输入 + 输出 + 缓存写入 + 缓存命中（和指标卡同口径） */
-  tokens: number;
+  tokens: number | null;
   cost: number | null;
   /** 缓存命中率（0–1）= 缓存命中 ÷（新增输入 + 缓存写入 + 缓存命中），和指标条同口径；没有输入时为 null */
   hitRate: number | null;
@@ -158,6 +161,7 @@ export function buildUsageTrendChartData(
               day: "2-digit",
             });
 
+      const missing = stat.partialArchive && !stat.requestCount;
       return {
         xKey,
         rawDate: stat.date,
@@ -168,14 +172,10 @@ export function buildUsageTrendChartData(
         outputTokens: stat.totalOutputTokens,
         cacheCreationTokens: stat.totalCacheCreationTokens,
         cacheReadTokens: stat.totalCacheReadTokens,
-        requests: stat.requestCount ?? 0,
-        tokens:
-          stat.totalInputTokens +
-          stat.totalOutputTokens +
-          stat.totalCacheCreationTokens +
-          stat.totalCacheReadTokens,
-        cost: cost ?? null,
-        hitRate: hitRateOf(stat),
+        requests: missing ? null : stat.requestCount ?? 0,
+        tokens: missing ? null : stat.totalTokens,
+        cost: missing ? null : cost ?? null,
+        hitRate: missing ? null : hitRateOf(stat),
       };
     }) || []
   );
@@ -296,7 +296,7 @@ export function UsageTrendChart({
   const { data: settings } = useSettingsQuery();
   const chartType = resolveTrendChartType(settings?.usageDisplay);
   const { startDate, endDate } = resolveUsageRange(range);
-  const { data: trends, isLoading } = useUsageTrends(
+  const trendQuery = useUsageTrends(
     range,
     { appType, providerName, model },
     {
@@ -304,8 +304,10 @@ export function UsageTrendChart({
     },
   );
 
+  const { data: trends, isLoading, error } = trendQuery;
   const durationSeconds = Math.max(endDate - startDate, 0);
-  const isHourly = durationSeconds <= 24 * 60 * 60;
+  const isHourly = trends?.length ? !trends[0].calendarDay : durationSeconds <= 24 * 60 * 60;
+  const unavailable = trends?.length && trends.every((point) => point.partialArchive && !point.requestCount);
   const language = i18n.resolvedLanguage || i18n.language || "en";
   const dateLocale = getLocaleFromLanguage(language);
   const tokenTickFormatter = useMemo(
@@ -402,8 +404,13 @@ export function UsageTrendChart({
         })}
       </h2>
 
+      <QueryNotice query={trendQuery} />
       <div ref={chartBoxRef} className="mt-1 h-[132px] w-full">
-        {isLoading ? (
+        {error && !trends ? null : unavailable ? (
+          <div role="status" className="flex h-full items-center justify-center text-caption text-fg-2">
+            {t("usage.archivedHoursUnavailable")}
+          </div>
+        ) : isLoading ? (
           <div className="flex h-full items-center justify-center">
             <Loader2 className="h-5 w-5 animate-spin text-fg-3" />
           </div>

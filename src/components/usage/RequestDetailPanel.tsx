@@ -244,6 +244,13 @@ function useDetailSections(request: RequestLog) {
     },
   ];
 
+  if (request.cacheCreation1hTokens > 0) {
+    tokens.push({
+      key: "write1h",
+      label: t("usage.cacheWrite1h"),
+      value: fmtInt(request.cacheCreation1hTokens, locale),
+    });
+  }
   const cost: DetailRow[] = [
     {
       key: "input",
@@ -266,6 +273,20 @@ function useDetailSections(request: RequestLog) {
       value: usd(request.cacheCreationCostUsd),
     },
   ];
+  // A native amount may have no component split. Do not present four zero charges.
+  if (request.costOrigin === "native" || unpriced) cost.length = 0;
+  cost.unshift({
+    key: "origin",
+    label: t("usage.costSource"),
+    value: t(`usage.origin.${request.costOrigin}`),
+  });
+  if (request.nativeCostUsd != null) {
+    cost.push({
+      key: "nativeCost",
+      label: t("usage.nativeCost"),
+      value: `$${request.nativeCostUsd}`,
+    });
+  }
   if (tiers.longContext) {
     cost.push({
       key: "longContext",
@@ -302,7 +323,7 @@ function useDetailSections(request: RequestLog) {
       multiplier != null && multiplier !== 1
         ? `${t("usage.detail.total")} (${t("usage.withMultiplier")})`
         : t("usage.detail.total"),
-    value: unpriced ? t("usage.unpriced") : usd(request.totalCostUsd),
+    value: unpriced ? t("usage.unpriced") : (request.costOrigin === "estimated" ? "≈" : "") + usd(request.totalCostUsd),
     strong: !unpriced,
     muted: unpriced,
     title: unpriced ? undefined : moneyTitle(request.totalCostUsd, 6),

@@ -21,21 +21,24 @@ pub(crate) fn parse_session_document(data: &str) -> Option<Value> {
     let mut log = MessageLog::default();
     let mut seen_record = false;
 
-    for line in data.lines() {
-        let Ok(Value::Object(mut record)) = serde_json::from_str::<Value>(line) else {
-            continue;
+    for line in data.lines().filter(|line| !line.trim().is_empty()) {
+        let Value::Object(mut record) = serde_json::from_str::<Value>(line).ok()? else {
+            return None;
         };
         seen_record = true;
-        if let Some(id) = record.get("$rewindTo").and_then(Value::as_str) {
-            log.rewind_to(id);
-        } else if record.get("id").is_some_and(Value::is_string) {
+        if let Some(id) = record.get("$rewindTo").and_then(record_id) {
+            log.rewind_to(&id);
+        } else if record.get("id").and_then(record_id).is_some()
+            || (record.get("type").and_then(Value::as_str) == Some("gemini")
+                && record.contains_key("tokens"))
+        {
             log.upsert(Value::Object(record));
         } else if let Some(Value::Object(mut set)) = record.remove("$set") {
             if let Some(Value::Array(list)) = set.remove("messages") {
                 log.reset(list);
             }
             metadata.extend(set);
-        } else if record.get("sessionId").is_some_and(Value::is_string) {
+        } else if record.get("sessionId").and_then(record_id).is_some() {
             if let Some(Value::Array(list)) = record.remove("messages") {
                 for msg in list {
                     log.upsert(msg);
@@ -52,6 +55,14 @@ pub(crate) fn parse_session_document(data: &str) -> Option<Value> {
     Some(Value::Object(metadata))
 }
 
+pub(crate) fn record_id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct MessageLog {
     messages: Vec<Value>,
@@ -60,7 +71,10 @@ struct MessageLog {
 
 impl MessageLog {
     fn upsert(&mut self, msg: Value) {
-        let Some(id) = msg.get("id").and_then(Value::as_str).map(str::to_string) else {
+        let Some(id) = msg.get("id").and_then(record_id) else {
+            // Preserve anonymous messages in replay order. Billing assigns a
+            // separate namespace so a generated ID cannot replace a native ID.
+            self.messages.push(msg);
             return;
         };
         match self.index.get(&id) {

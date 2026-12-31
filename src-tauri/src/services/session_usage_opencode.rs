@@ -37,7 +37,7 @@ struct OpenCodeMessageData {
     reasoning_tokens: u32,
     cache_read_tokens: u32,
     cache_write_tokens: u32,
-    cost: f64,
+    cost: Option<f64>,
     model_id: String,
     /// opencode.json 里的供应商 key，和卡片 id 相同
     provider_id: Option<String>,
@@ -251,6 +251,9 @@ fn sync_opencode_usage_from_path_with_cursors(
         }
 
         if session_has_incomplete_usage {
+            // A writer may finish the message without changing the database
+            // file timestamp. Leave the file cursor uncommitted until then.
+            result.deferred_files = 1;
             continue;
         }
 
@@ -264,7 +267,7 @@ fn sync_opencode_usage_from_path_with_cursors(
     }
 
     // 仅在本轮完全成功时推进文件级状态；否则保留下次重试入口。
-    if !has_sync_errors {
+    if !has_sync_errors && result.deferred_files == 0 {
         update_sync_state(db, &db_path_str, file_modified, 0)?;
         let conn = lock_conn!(db.conn);
         mark_reasoning_effort_synced(&conn, &db_path_str)?;
@@ -525,7 +528,10 @@ fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> 
         return None;
     }
 
-    let cost = value.get("cost").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let cost = value
+        .get("cost")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0);
 
     // V1 把模型 ID 放在 `modelID` 字符串里；V2 的 `model` 是
     // `{ id, providerID, variant }` 对象（也兼容纯字符串形态）。
@@ -627,13 +633,18 @@ fn insert_opencode_message(
         cache_creation_tokens: msg.cache_write_tokens,
         created_at,
     };
-    if should_skip_session_insert(&conn, request_id, &dedup_key)? {
+    if should_skip_session_insert(&conn, request_id, &dedup_key, Some(session_id))? {
         return Ok(false);
     }
 
     // 如果 opencode 已经提供了费用，直接使用；否则从模型定价计算
+    let pricing = if msg.cost.is_none() {
+        find_model_pricing(&conn, &msg.model_id)
+    } else {
+        None
+    };
     let [input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost] =
-        if msg.cost > 0.0 {
+        if let Some(cost) = msg.cost {
             // opencode 已计算费用，直接使用
             // 简化处理：全部放入 total_cost（opencode 的 cost 是聚合值，无法精确拆分）
             [
@@ -641,10 +652,10 @@ fn insert_opencode_message(
                 "0".to_string(),
                 "0".to_string(),
                 "0".to_string(),
-                msg.cost.to_string(),
+                cost.to_string(),
             ]
         } else {
-            // opencode 费用为 0（如免费模型），尝试用 cc-switch 自带的模型定价计算
+            // 仅在来源没有提供金额时估算。
             let usage = TokenUsage {
                 input_tokens: msg.input_tokens,
                 output_tokens: output_with_reasoning,
@@ -655,22 +666,19 @@ fn insert_opencode_message(
                 message_id: None,
             };
 
-            cost_columns(
-                "opencode",
-                &usage,
-                find_model_pricing(&conn, &msg.model_id).as_ref(),
-                Decimal::ONE,
-            )
+            cost_columns("opencode", &usage, pricing.as_ref(), Decimal::ONE)
         };
 
-    let inserted_rows = conn.execute(
+    let inserted_rows = conn.prepare_cached(
         "INSERT OR IGNORE INTO proxy_request_logs (
             request_id, provider_id, app_type, model, request_model,
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
-            provider_type, is_streaming, cost_multiplier, created_at, data_source, reasoning_effort
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+            provider_type, is_streaming, cost_multiplier, created_at, data_source, reasoning_effort, native_cost_usd, cost_origin
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26,
+          CASE WHEN ?26 IS NOT NULL THEN 'native' ELSE ?27 END)"
+        )?.execute(
         rusqlite::params![
             request_id,
             "_opencode_session",   // provider_id
@@ -698,10 +706,12 @@ fn insert_opencode_message(
             created_at,
             "opencode_session",    // data_source
             msg.reasoning_effort,
+            msg.cost.map(|n|n.to_string()),
+            super::session_usage::calculated_origin(pricing.is_some(), &total_cost),
         ],
     )
     .map_err(|e| AppError::Database(format!("插入 OpenCode 会话日志失败: {e}")))?;
-    if inserted_rows > 0 && msg.cost <= 0.0 {
+    if inserted_rows > 0 && msg.cost.is_none() {
         Database::apply_session_peak_pricing(
             &conn,
             request_id,
@@ -909,6 +919,42 @@ mod tests {
             .unwrap()
             .get(&key)
             .map(|c| c.last_modified)
+    }
+
+    #[test]
+    fn unfinished_message_is_deferred_until_the_source_completes() {
+        let source = mixed_database();
+        source
+            .execute("INSERT INTO session VALUES ('s', 100)", [])
+            .unwrap();
+        source
+            .execute(
+                "INSERT INTO message VALUES ('m','s',100,100,?1)",
+                [usage_message(20, false)],
+            )
+            .unwrap();
+        let (_dir, path) = write_database(&source);
+        let db = Database::memory().unwrap();
+        for _ in 0..2 {
+            let result = sync_opencode_usage_from_path(&db, &path).unwrap();
+            assert_eq!((result.imported, result.deferred_files), (0, 1));
+            assert!(!crate::services::session_usage::load_sync_cursors(&db)
+                .unwrap()
+                .contains_key(path.to_string_lossy().as_ref()));
+        }
+        let source = rusqlite::Connection::open(&path).unwrap();
+        source
+            .execute(
+                "UPDATE message SET data=?1 WHERE id='m'",
+                [usage_message(20, true)],
+            )
+            .unwrap();
+        let result = sync_opencode_usage_from_path(&db, &path).unwrap();
+        assert_eq!((result.imported, result.deferred_files), (1, 0));
+        assert_eq!(
+            sync_opencode_usage_from_path(&db, &path).unwrap().imported,
+            0
+        );
     }
 
     #[test]
@@ -1283,7 +1329,7 @@ mod tests {
         assert_eq!(data.reasoning_tokens, 419);
         assert_eq!(data.cache_read_tokens, 52480);
         assert_eq!(data.cache_write_tokens, 0);
-        assert!((data.cost - 0.0023113).abs() < 1e-10);
+        assert!((data.cost.unwrap() - 0.0023113).abs() < 1e-10);
         assert_eq!(data.model_id, "deepseek-v4-pro");
         assert_eq!(data.timestamp_ms, 1779755333700);
         assert_eq!(data.latency_ms, 1779755350639 - 1779755333700);

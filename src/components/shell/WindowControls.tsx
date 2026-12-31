@@ -26,7 +26,12 @@ export function WindowControls() {
           if (active) setMaximized(value);
         };
         await update();
-        unlisten = await win.onResized(() => void update());
+        if (!active) return;
+        const stop = await win.onResized(() => {
+          void update().catch((error) => console.error("Failed to read window state", error));
+        });
+        if (active) unlisten = stop;
+        else stop();
       } catch (error) {
         console.error("[WindowControls] Failed to sync maximized state", error);
       }
@@ -93,14 +98,7 @@ export function WindowControls() {
           type="button"
           className={cn(BUTTON, "hover:bg-danger-soft hover:text-danger-text")}
           aria-label={t("header.windowClose")}
-          onClick={() => {
-            try {
-              const win = getCurrentWindow();
-              void win.close().catch(() => void win.hide());
-            } catch (error) {
-              console.error("[WindowControls] Close window failed", error);
-            }
-          }}
+          onClick={() => void run(() => getCurrentWindow().close())}
         >
           <X className="h-4 w-4" />
         </button>

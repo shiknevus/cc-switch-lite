@@ -1,7 +1,6 @@
 //! 系统托盘：关窗后留在托盘继续后台同步，托盘菜单负责唤回主窗口、立即同步、退出。
 //!
-//! 轻量版没有完整版的供应商切换菜单，托盘只有三项固定动作，因此这里不用维护
-//! 菜单模型，只在创建时挂一次菜单和事件处理。
+//! 全局菜单事件在安装应用时注册一次。语言变更仅刷新托盘菜单。
 
 use tauri::menu::{Menu, MenuBuilder, MenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -21,53 +20,30 @@ pub const MENU_QUIT: &str = "tray_quit";
 /// 托盘悬停提示；Windows 的提示缓冲区是 128 个 UTF-16 单元，这里的长度远够。
 const TRAY_TOOLTIP: &str = "CC Switch Lite";
 
-/// 按界面语言取托盘文案：设置存在数据库里，托盘在 setup 阶段建，早于前端读设置，
-/// 这里直接读一次库，拿不到就按系统语言猜。
-fn tray_texts(app: &AppHandle) -> (String, String, String, String) {
-    let language = app
-        .try_state::<AppState>()
-        .and_then(|state| crate::settings::get_settings_from_db(&state.db).ok())
-        .map(|settings| settings.language)
-        .unwrap_or_else(|| "zh".to_string());
+const TRAY_LABELS: [(&str, [&str; 4]); 4] = include!(concat!(env!("OUT_DIR"), "/tray_labels.rs"));
 
-    if language.starts_with("zh") {
-        (
-            "显示主窗口".to_string(),
-            "切换桌面悬浮栏".to_string(),
-            "立即同步用量".to_string(),
-            "退出 CC Switch Lite".to_string(),
-        )
-    } else if language.starts_with("ja") {
-        (
-            "メインウィンドウを表示".to_string(),
-            "デスクトップフローティングバーを切替".to_string(),
-            "使用量を今すぐ同期".to_string(),
-            "CC Switch Lite を終了".to_string(),
-        )
-    } else {
-        (
-            "Show Main Window".to_string(),
-            "Toggle Desktop Float Bar".to_string(),
-            "Sync Usage Now".to_string(),
-            "Quit CC Switch Lite".to_string(),
-        )
-    }
+fn tray_texts(language: &str) -> [&'static str; 4] {
+    TRAY_LABELS
+        .iter()
+        .find(|(lang, _)| lang.eq_ignore_ascii_case(language))
+        .or_else(|| {
+            TRAY_LABELS
+                .iter()
+                .find(|(lang, _)| language.starts_with(lang))
+        })
+        .unwrap_or(&TRAY_LABELS[2])
+        .1
 }
 
-/// 建托盘和固定菜单。重复调用会先移掉旧托盘，避免留两个图标。
 pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
-    let (show, toggle_float, sync_now, quit) = tray_texts(app);
+    let language = app.state::<AppState>().settings().language;
+    let [show, toggle_float, sync_now, quit] = tray_texts(&language);
 
-    let show_item = MenuItem::with_id(app, MENU_SHOW, &show, true, None::<&str>)?;
-    let float_item = MenuItem::with_id(
-        app,
-        MENU_TOGGLE_FLOAT_BAR,
-        &toggle_float,
-        true,
-        None::<&str>,
-    )?;
-    let sync_item = MenuItem::with_id(app, MENU_SYNC_NOW, &sync_now, true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, MENU_QUIT, &quit, true, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, MENU_SHOW, show, true, None::<&str>)?;
+    let float_item =
+        MenuItem::with_id(app, MENU_TOGGLE_FLOAT_BAR, toggle_float, true, None::<&str>)?;
+    let sync_item = MenuItem::with_id(app, MENU_SYNC_NOW, sync_now, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, MENU_QUIT, quit, true, None::<&str>)?;
     let menu: Menu<_> = MenuBuilder::new(app)
         .item(&show_item)
         .item(&float_item)
@@ -76,12 +52,15 @@ pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
         .item(&quit_item)
         .build()?;
 
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        return tray.set_menu(Some(menu));
+    }
+
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip(TRAY_TOOLTIP)
         .menu(&menu)
         // 左键单击显示主窗口，菜单只在右键弹（下面的 on_tray_icon_event 负责左键）
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| handle_menu_event(app, &event.id.0))
         .on_tray_icon_event(|tray, event| {
             if let tauri::tray::TrayIconEvent::Click {
                 button: tauri::tray::MouseButton::Left,
@@ -97,7 +76,6 @@ pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
         builder = builder.icon(icon.0).icon_as_template(icon.1);
     }
 
-    let _ = app.remove_tray_by_id(TRAY_ID);
     builder.build(app)?;
     log::info!("托盘已创建");
     Ok(())
@@ -162,14 +140,17 @@ fn open_main_window(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 /// 只允许主界面释放自己。重新显示过的窗口不能被上一次关闭的计时器销毁。
 #[tauri::command]
 pub fn release_hidden_main(window: WebviewWindow) -> Result<(), String> {
-    if window.label() == "main" && !window.is_visible().map_err(|err| err.to_string())? {
+    if window.app_handle().tray_by_id(TRAY_ID).is_some()
+        && window.label() == "main"
+        && !window.is_visible().map_err(|err| err.to_string())?
+    {
         window.destroy().map_err(|err| err.to_string())?;
         log::info!("已释放托盘中的主界面");
     }
     Ok(())
 }
 
-fn handle_menu_event(app: &AppHandle, id: &str) {
+pub(crate) fn handle_menu_event(app: &AppHandle, id: &str) {
     match id {
         MENU_SHOW => show_main_window(app),
         MENU_TOGGLE_FLOAT_BAR => {
@@ -181,20 +162,21 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             });
         }
         MENU_SYNC_NOW => {
-            let db = app
-                .try_state::<AppState>()
-                .map(|state| state.db.clone())
-                .expect("托盘同步时 AppState 尚未注册");
+            let Some(state) = app.try_state::<AppState>().map(|s| s.inner().clone()) else {
+                return;
+            };
             tauri::async_runtime::spawn(async move {
-                // 用户明确要求同步：有扫描在跑就排在它后面，而不是静默丢掉这次点击。
-                let _guard = crate::services::session_usage::session_sync_mutex()
-                    .lock()
-                    .await;
-                let _ = tauri::async_runtime::spawn_blocking(move || {
-                    crate::services::session_usage::sync_all_unlocked(&db)
-                })
-                .await;
-                log::info!("托盘「立即同步」完成");
+                match state.scan().await {
+                    Ok(report) if report.errors.is_empty() && report.deferred_files == 0 => {
+                        log::info!("托盘同步完成")
+                    }
+                    Ok(report) => log::warn!(
+                        "托盘同步暂缓 {} 个文件，{} 个错误",
+                        report.deferred_files,
+                        report.errors.len()
+                    ),
+                    Err(error) => log::error!("托盘同步任务失败: {error}"),
+                }
             });
         }
         MENU_QUIT => {
@@ -202,5 +184,22 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             app.exit(0);
         }
         other => log::debug!("未处理的托盘菜单事件: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_menu_uses_the_same_four_languages_after_repeated_switches() {
+        for _ in 0..4 {
+            for (lang, expected) in TRAY_LABELS {
+                assert_eq!(tray_texts(lang), expected);
+            }
+        }
+        assert_ne!(tray_texts("zh"), tray_texts("zh-TW"));
+        assert_eq!(tray_texts("zh-tw"), tray_texts("zh-TW"));
+        assert_eq!(tray_texts("ja-JP"), tray_texts("ja"));
+        assert_eq!(tray_texts("fr"), tray_texts("en"));
     }
 }

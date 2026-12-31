@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::{
     collections::HashSet,
     fs,
-    io::{BufRead, BufReader},
+    io::BufReader,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -46,27 +46,72 @@ pub(crate) fn transcript_files() -> Vec<(String, PathBuf)> {
 pub(crate) fn records(path: &Path) -> Result<Vec<Value>, String> {
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut rows = Vec::new();
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        if let Ok(mut row) = serde_json::from_str::<Value>(&line) {
-            if let Some(map) = row.as_object_mut() {
-                // Drop tool output and conversation text once the usage fields are available.
-                if map.get("type").and_then(Value::as_str) != Some("USER_INPUT") {
-                    map.remove("content");
-                }
-                map.remove("tool_calls");
-                rows.push(row);
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut line_no = 0;
+    let mut retained_bytes = 0usize;
+    loop {
+        line.clear();
+        if crate::services::session_usage::read_usage_line(&mut reader, &mut line)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            == 0
+        {
+            break;
+        }
+        line_no += 1;
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let mut row = serde_json::from_slice::<Value>(&line)
+            .map_err(|e| format!("{}:{line_no}: {e}", path.display()))?;
+        if let Some(map) = row.as_object_mut() {
+            // Only the model-switch marker is needed from user input. Avoid
+            // retaining full prompts, tool payloads or attachments for a file.
+            let selected = if map.get("type").and_then(Value::as_str) == Some("USER_INPUT") {
+                map.get("content")
+                    .and_then(Value::as_str)
+                    .and_then(model_from_settings_change)
+            } else {
+                None
+            };
+            map.retain(|key, value| {
+                matches!(
+                    key.as_str(),
+                    "type"
+                        | "status"
+                        | "model"
+                        | "step_index"
+                        | "created_at"
+                        | "input_tokens"
+                        | "output_tokens"
+                        | "cache_read_tokens"
+                        | "cache_write_tokens"
+                ) && !value.is_object()
+                    && !value.is_array()
+            });
+            if let Some(selected) = selected {
+                map.insert("selected_model".to_owned(), Value::String(selected));
             }
+            retained_bytes = retained_bytes.saturating_add(
+                map.values()
+                    .filter_map(Value::as_str)
+                    .map(str::len)
+                    .sum::<usize>(),
+            );
+            if rows.len() >= 262_144 || retained_bytes > 32 * 1024 * 1024 {
+                return Err(format!(
+                    "{}:{line_no}: Antigravity transcript metadata is too large",
+                    path.display()
+                ));
+            }
+            rows.push(row);
         }
     }
     Ok(rows)
 }
 
 pub(crate) fn timestamp(value: &Value) -> Option<i64> {
-    let ts = &value["created_at"];
-    ts.as_str()
-        .and_then(crate::services::session_usage::parse_timestamp_millis)
-        .or_else(|| ts.as_i64())
+    crate::services::session_usage::event_time_millis(&value["created_at"])
 }
 
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
@@ -271,7 +316,7 @@ fn model_change_line(line: &str) -> Option<String> {
 }
 
 fn valid_transcript(root: &Path, canonical_root: Option<&Path>, id: &str) -> Option<PathBuf> {
-    let logs = root.join(id).join(".system_generated/logs");
+    let logs = root.join(id).join(".system_generated").join("logs");
     ["transcript_full.jsonl", "transcript.jsonl"]
         .into_iter()
         .map(|f| logs.join(f))

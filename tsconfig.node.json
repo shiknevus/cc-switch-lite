@@ -1,6 +1,9 @@
 {
   "compilerOptions": {
     "composite": true,
+    "emitDeclarationOnly": true,
+    "outDir": "./node_modules/.cache/cc-switch-lite/config",
+    "tsBuildInfoFile": "./node_modules/.cache/cc-switch-lite/node.tsbuildinfo",
     "skipLibCheck": true,
     "module": "ESNext",
     "moduleResolution": "bundler",

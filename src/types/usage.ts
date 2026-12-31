@@ -1,5 +1,29 @@
 // 使用统计相关类型定义
 
+interface StorageReview {
+  count: number;
+  examples: string[];
+}
+
+export interface UsageStorageInfo {
+  databasePath: string;
+  pricingPath: string;
+  restoreDir: string;
+  retentionDays: number;
+  inheritedHistory: boolean;
+  pendingCosts: number;
+  legacyAggregates: number;
+  unverifiedReplays: StorageReview;
+  agyOverlap: StorageReview;
+  fallbackPairs: StorageReview;
+  scanIssues: {
+    source: string;
+    deferredFiles: number;
+    errors: number;
+    firstError: string | null;
+  }[];
+}
+
 export interface RequestLog {
   requestId: string;
   providerId: string;
@@ -19,6 +43,9 @@ export interface RequestLog {
   outputTokens: number;
   cacheReadTokens: number;
   cacheCreationTokens: number;
+  cacheCreation1hTokens: number;
+  costOrigin: "unknown" | "legacy" | "estimated" | "native" | "free";
+  nativeCostUsd: string | null;
   inputCostUsd: string;
   outputCostUsd: string;
   cacheReadCostUsd: string;
@@ -33,6 +60,14 @@ export interface RequestLog {
   errorMessage?: string;
   createdAt: number;
   dataSource?: string;
+}
+
+export interface SyncCounts {
+  imported: number;
+  filesScanned: number;
+  errors: number;
+  deferredFiles: number;
+  lastCompletedAt: number | null;
 }
 
 export interface SessionSyncResult {
@@ -69,13 +104,30 @@ export interface ModelsDevSyncConfig {
   lastSyncError: string | null;
 }
 
+export interface ModelsDevSyncResult {
+  imported: number;
+  changed: number;
+  protected: number;
+  deleted: number;
+  conflicts: number;
+  incomplete: number;
+  unavailable: number;
+}
+
 export interface ModelsDevSyncState {
+  importedKeys: Record<string, string>;
+  manualModelIds: string[];
+  deletedModelIds: string[];
+  lastReport: ModelsDevSyncResult | null;
   config: ModelsDevSyncConfig;
   configPath: string;
 }
 
 export interface UsageSummary {
   totalRequests: number;
+  estimatedRequests: number;
+  unpricedRequests: number;
+  legacyCostRequests: number;
   totalCost: string;
   totalInputTokens: number;
   totalOutputTokens: number;
@@ -93,7 +145,16 @@ export interface UsageSummaryByApp {
   summary: UsageSummary;
 }
 
+export interface UsageFilterOptions {
+  partialArchive: boolean;
+  apps: string[];
+  models: Record<string, number>;
+  providers: Record<string, number>;
+}
+
 export interface DailyStats {
+  calendarDay: boolean;
+  partialArchive: boolean;
   date: string;
   requestCount: number;
   totalCost: string;
@@ -300,7 +361,7 @@ type UsageCostLog = Pick<
   | "totalCostUsd"
   | "statusCode"
 > &
-  Partial<Pick<RequestLog, "costMultiplier">>;
+  Partial<Pick<RequestLog, "costMultiplier" | "costOrigin" | "nativeCostUsd">>;
 
 export function hasUsageTokens(log: UsageCostLog): boolean {
   return (
@@ -359,6 +420,9 @@ export function providerMultiplier(
 }
 
 export function isUnpricedUsage(log: UsageCostLog): boolean {
+  if (log.nativeCostUsd != null || (log.costOrigin && log.costOrigin !== "unknown")) {
+    return false;
+  }
   const totalCost = Number.parseFloat(log.totalCostUsd);
   const multiplier =
     log.costMultiplier == null

@@ -44,7 +44,7 @@
     "mini": "Keep cost and tokens visible in a mini bar when idle",
     "grip": "Turn off the mini bar and restore the edge indicator",
     "miniDisabled": "Unpin and enable auto-hide to switch mini mode",
-    "syncStatus": "Last sync imported {{imported}} with {{errors}} errors",
+    "syncStatus": "Last scan · Added {{imported}} · Files deferred {{deferredFiles}} · Errors {{errors}}",
     "allApps": "All clients",
     "appDetails": "View usage details for {{app}}",
     "details": "Show input, output, cache hit rate and success rate for all clients",
@@ -68,7 +68,8 @@
     "rangeTodayHint": "Usage since midnight",
     "rangeSessionHint": "Start counting usage now",
     "rangeSessionActiveHint": "Session started at {{time}}. Click to reset. Scroll to switch ranges without resetting.",
-    "nextPage": "Next page"
+    "nextPage": "Next page",
+    "hideFailed": "Could not close the floating bar. Try again."
   },
   "header": {
     "windowClose": "Close window",
@@ -266,7 +267,7 @@
       "configureTitle": "Choose models for automatic pricing sync",
       "disabled": "Disabled",
       "enableConfirmAction": "Enable automatic sync",
-      "enableConfirmMessage": "After enabling, CC Switch will periodically update prices for the selected models from models.dev when it launches (at most once every 6 hours). Built-in and manually configured prices with the same model ID will be overwritten.",
+      "enableConfirmMessage": "On startup, Lite will download the public models.dev catalog unless it synced in the last 6 hours. Manual prices and deletions are preserved.",
       "enableConfirmTitle": "Enable automatic pricing sync?",
       "enabled": "Enabled",
       "lastError": "Last automatic sync failed: {{error}}",
@@ -279,12 +280,16 @@
       "reloadLocalFile": "Reload file",
       "selectFiltered": "Select filtered ({{count}})",
       "selectedCount": "{{count}} models selected",
-      "selectionHint": "Selections with the same normalized model ID are imported once.",
+      "selectionHint": "Only models with both input and output prices are listed. Manual selection wins ties, followed by newer releases and then full ID in ascending order.",
       "selectionSaved": "Automatic pricing selection saved",
       "syncFailed": "Pricing sync failed: {{error}}",
       "syncNow": "Sync now",
-      "syncSuccess": "Pricing sync complete: {{imported}} models checked, {{changed}} updated",
-      "title": "Automatic models.dev pricing sync"
+      "syncSuccess": "Applied {{imported}}, changed {{changed}}. Skipped {{protected}} manual, {{deleted}} deleted, {{conflicts}} duplicate, {{incomplete}} incomplete and {{unavailable}} unavailable.",
+      "title": "Automatic models.dev pricing sync",
+      "manual": "Sync will keep the manual price.",
+      "deleted": "Sync will skip this deleted model.",
+      "activeSource": "Current source · {{source}}",
+      "conflictPrice": "{{source}} takes priority at ${{input}} input and ${{output}} output per million tokens."
     },
     "modelsDevDefaultHint": "Showing the {{shown}} most recently released models (of {{total}}) — type to search all",
     "modelsDevHint": "Skip manual entry — pick model pricing from {{source}}",
@@ -324,7 +329,7 @@
     "pricing": {
       "cacheWrite": "Cache write",
       "commonIncluded": "includes common models",
-      "costHelp": "Each request is priced by its model: fresh input, output, cache hits and cache writes are each multiplied by their unit price and added up.",
+      "costHelp": "Client-reported amounts are preserved. Estimates use input, output, cache reads and writes, and applicable multipliers. Unpriced usage is excluded and may lower the total.",
       "costHelpTitle": "How cost is calculated",
       "deleteAria": "Delete pricing for {{name}}",
       "editAria": "Edit pricing for {{name}}",
@@ -353,23 +358,23 @@
       "actionEllipsis": "Rebuild agy Usage",
       "completed": "Rebuild complete: {{imported}} imported, {{errors}} errors, {{skipped}} skipped",
       "confirmAction": "Back Up and Rebuild",
-      "confirmMessage": "This will clear existing Antigravity session records and rollups, then re-import from local session logs and native databases.\n\nHistory for deleted logs will be lost.",
+      "confirmMessage": "Lite rebuilds Antigravity usage in a temporary database. After validation it creates a restore point and replaces only this source’s details, totals and scan progress. Other sources and original logs stay intact.",
       "confirmTitle": "Rebuild Antigravity (agy) usage?",
       "description": "Rebuild Antigravity (agy) session usage from local session logs and native databases",
       "failed": "Antigravity (agy) usage rebuild failed: {{error}}",
       "title": "Antigravity (agy) Usage Maintenance",
-      "warning": "Lite backs up the database first. History missing from all local session sources cannot be restored by scanning."
+      "warning": "Lite checks the source before creating a restore point. Errors, deferred files, incomplete coverage or concurrent changes cancel the rebuild."
     },
     "rebuildCodex": {
       "actionEllipsis": "Rebuild Codex Usage",
       "completed": "Rebuild complete: {{imported}} imported, {{errors}} errors, {{suspected}} suspected duplicates, {{deferred}} deferred files",
       "confirmAction": "Back Up and Rebuild",
-      "confirmMessage": "This clears existing Codex session details and rollups, then imports them again from local Codex logs.\n\nHistory with deleted logs will be lost. Forks whose parent rollout is missing will be deferred.",
+      "confirmMessage": "Lite rebuilds Codex usage in a temporary database. After validation it creates a restore point and replaces only this source’s details, totals and scan progress. Other sources and original logs stay intact.",
       "confirmTitle": "Rebuild Codex usage?",
       "description": "Rebuild Codex session usage from local rollout logs",
       "failed": "Codex usage rebuild failed: {{error}}",
       "title": "Codex Usage Maintenance",
-      "warning": "The database is backed up first. History whose source JSONL has been deleted cannot be re-imported."
+      "warning": "Lite checks the source before creating a restore point. Errors, deferred files, incomplete coverage or concurrent changes cancel the rebuild."
     },
     "refreshInterval": "Session log scan interval",
     "refreshMenu": {
@@ -396,7 +401,8 @@
     "sessionSync": {
       "syncCompleted": "Sync completed: {{imported}} imported, {{files}} files scanned, {{errors}} errors",
       "syncFailed": "Session usage sync failed: {{error}}",
-      "syncNow": "Sync Now"
+      "syncNow": "Sync Now",
+      "incomplete": "Scan incomplete. Imported {{imported}} · Files deferred {{deferred}} · Errors {{errors}}. You can retry now."
     },
     "sources": {
       "agyHelpTitle": "What does Antigravity (agy) usage maintenance do?",
@@ -417,7 +423,7 @@
     "speedHelpTitle": "Output speed",
     "speedSumHelp": "Total output tokens ÷ total generation time (weighted, not averaged per request).",
     "speedSumHelpEstimated": "Shown when no routed data exists; from session logs, ≥ 200 tokens. Claude Code and Codex use requests with an inferred first token and exclude that wait; otherwise the wait is included (reads low)",
-    "speedSumHelpRouted": "Requests with ≥ 100 output tokens only",
+    "speedSumHelpRouted": "Successful detail rows with first-token timing, at least 100 output tokens and 100 ms of generation, capped at 10,000 tok/s.",
     "speedSumHelpTitle": "Output speed",
     "speedValue": "{{value}} tok/s",
     "startTime": "Start Time",
@@ -464,6 +470,48 @@
       "autoLaunchHint": "Launch on startup registers CC Switch Lite with your system's startup items. With Silent Startup on, booting only leaves it in the tray instead of opening the main window. Launching it manually always shows the window.",
       "trayHint": "Closing the main window keeps CC Switch Lite running in the system tray, still syncing usage in the background. Left-click the tray icon to bring the window back, right-click for the menu."
     },
-    "withMultiplier": "with multiplier"
+    "withMultiplier": "with multiplier",
+    "staleData": "Refresh failed. Showing data from {{time}}.",
+    "queryFailed": "Could not load usage data. Try again.",
+    "partialArchive": "Archives only retain daily totals. Archived usage on partially selected days is excluded from totals and trends.",
+    "cacheWrite1h": "Of which 1-hour writes",
+    "costSource": "Cost source",
+    "origin": {
+      "native": "Client-reported",
+      "estimated": "Estimated from model prices",
+      "legacy": "Stored amount, source unknown",
+      "free": "Confirmed zero charge",
+      "unknown": "Insufficient pricing data"
+    },
+    "nativeCost": "Original amount (USD)",
+    "successHelp": "The share of all requests with 2xx status. Includes session imports recorded as successful, so this does not measure proxy availability.",
+    "noTimingSample": "No eligible timing samples. Archived, short or untimed requests may be excluded.",
+    "speedDenominator": "Based on {{tokens}} output tokens over {{ms}} ms.",
+    "storage": {
+      "title": "Local data and checks",
+      "help": "Checks read the Lite database without changing records, totals or other apps’ files.",
+      "retention": "Lite retains {{days}} local calendar days of details. It replaces older details in its database with daily totals and leaves source logs untouched.",
+      "inherited": "History was imported read-only on first use. The full app’s database is no longer synced.",
+      "databasePath": "Usage database",
+      "pricingPath": "Price file",
+      "restoreDir": "Rebuild restore points",
+      "pending": "Requests awaiting pricing and excluded from cost totals · {{count}}",
+      "legacy": "Requests in older totals without enough detail to verify individually · {{count}}. Original totals are preserved.",
+      "unverifiedReplays": "Possible archive replays held out of totals · {{count}}",
+      "agyOverlap": "Possible overlap with old Antigravity records · {{count}}",
+      "fallbackPairs": "Inferred matches missing a session ID, counted once via the proxy · {{count}}",
+      "examples": "Up to 10 local identifiers for review.",
+      "scanIssues": "Sources with outstanding scan issues",
+      "scanIssue": "{{source}} · Files deferred {{deferredFiles}} · Errors {{errors}}",
+      "deferred": "Some files are still being written or could only be read in part. Retry after the client finishes writing."
+    },
+    "archivedHoursUnavailable": "Hourly details are unavailable. Select the entire archived day.",
+    "summaryCostNotes": "Estimated (≈) {{estimatedRequests}} · Excluded pending prices (*) {{unpricedRequests}} · Unverified older costs {{legacyCostRequests}}."
+  },
+  "tray": {
+    "show": "Show Main Window",
+    "toggle": "Toggle Desktop Float Bar",
+    "sync": "Sync Usage Now",
+    "quit": "Quit CC Switch Lite"
   }
 }

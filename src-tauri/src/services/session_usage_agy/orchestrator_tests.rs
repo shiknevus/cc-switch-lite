@@ -4,8 +4,8 @@ use serde_json::json;
 fn rows(mode: &str) -> Vec<Value> {
     vec![
         json!({"step_index":0,"type":"USER_INPUT","content":format!("changed setting `Model Selection` from None to {mode}. No need to comment")}),
-        json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
-        json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":mode,"input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":mode,"input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
     ]
 }
 
@@ -111,7 +111,7 @@ fn orchestrator_splits_native_generations_and_preserves_request_mode() {
         let db = Database::memory().unwrap();
         let mut rows = rows(mode);
         // A concrete per-response model still wins over both mode and native metadata.
-        rows.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","input_tokens":1_000_000}));
+        rows.push(json!({"step_index":5,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","input_tokens":1_000_000}));
         assert_eq!(
             import_records(&db, "session", &rows, Some(&source)).unwrap(),
             (3, 0)
@@ -260,9 +260,9 @@ fn orchestrator_backfills_timed_history_after_parser_upgrade_once() {
 #[test]
 fn cli_orchestrator_worker_alias_attributes_to_hydrogen_with_or_without_native_db() {
     let cli_rows = vec![
-        json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-pro-orchestrator","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
-        json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
-        json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-pro-orchestrator","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":5,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
     ];
 
     // Without a native database, the planner alias stays unresolved while the worker alias
@@ -373,8 +373,8 @@ fn cli_orchestrator_worker_history_reattributes_after_v2_cursor_upgrade_once() {
         .join("brain/session/.system_generated/logs/transcript_full.jsonl");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     let rows = [
-        json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-pro-orchestrator","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
-        json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-pro-orchestrator","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
     ];
     let text = rows
         .iter()
@@ -462,8 +462,8 @@ fn cli_worker_ignores_generic_native_labels_when_field19_is_empty() {
     );
     let db = Database::memory().unwrap();
     let worker_rows = [
-        json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
-        json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":5,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
     ];
     assert_eq!(
         import_records(&db, "session", &worker_rows, Some(&source)).unwrap(),
@@ -492,7 +492,7 @@ fn cli_worker_does_not_inherit_stale_direct_hydrogen_selection_across_rewind() {
     let db_rewind = Database::memory().unwrap();
     let direct_rows = [
         json!({"step_index":0,"type":"USER_INPUT","content":"changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh). No need to comment"}),
-        json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
     ];
     assert_eq!(
         import_records(&db_rewind, "session", &direct_rows, None).unwrap(),
@@ -507,7 +507,7 @@ fn cli_worker_does_not_inherit_stale_direct_hydrogen_selection_across_rewind() {
     );
     let rewound_rows = [
         json!({"step_index":0,"type":"USER_INPUT","content":"changed setting `Model Selection` from None to Orchestrator (Carbon). No need to comment"}),
-        json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":2_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":2_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
     ];
     assert_eq!(
         import_records(&db_rewind, "session", &rewound_rows, None).unwrap(),
@@ -559,8 +559,8 @@ fn cli_worker_does_not_inherit_stale_direct_hydrogen_selection_across_rewind() {
         .execute_batch("DROP TABLE gen_metadata")
         .unwrap();
     let rewritten_cli = [
-        json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
-        json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+        json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
     ];
     assert_eq!(
         import_records(&db_mixed, "session", &rewritten_cli, Some(&source)).unwrap(),

@@ -15,19 +15,28 @@ export const settingsKeys = {
   all: ["settings"] as const,
 };
 
+// An IPC reply can arrive after another window has already committed a change.
+export function newerSettings(previous: Settings | undefined, next: Settings) {
+  return (previous?.revision ?? -1) > (next.revision ?? 0) ? previous! : next;
+}
+
+export function acceptSettings(next: Settings) {
+  queryClient.setQueryData<Settings>(settingsKeys.all, (current) => newerSettings(current, next));
+}
+
 export function useSettingsQuery() {
   return useQuery({
     queryKey: settingsKeys.all,
     queryFn: () => settingsApi.get(),
+    structuralSharing: (previous, next) =>
+      newerSettings(previous as Settings | undefined, next as Settings),
   });
 }
 
 export function useUpdateSettingsMutation() {
   return useMutation({
-    mutationFn: (settings: Settings) => settingsApi.save(settings),
-    onSuccess: (_, settings) => {
-      queryClient.setQueryData(settingsKeys.all, settings);
-    },
+    mutationFn: (settings: Partial<Settings>) => settingsApi.save(settings),
+    onSuccess: acceptSettings,
   });
 }
 

@@ -5,7 +5,7 @@
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::services::sql_helpers::{fresh_input_sql, INPUT_TOKEN_SEMANTICS_FRESH};
-use crate::services::usage_stats::effective_usage_log_filter;
+use crate::services::usage_stats::{effective_usage_log_filter, DETAIL_COST_COUNTS};
 use chrono::{Duration, Local, TimeZone};
 
 /// Compute the rollup/prune cutoff aligned to a local-day boundary.
@@ -22,9 +22,12 @@ fn compute_local_midnight_cutoff(
     retain_days: i64,
 ) -> Result<i64, AppError> {
     let target_day = now
-        .checked_sub_signed(Duration::days(retain_days))
-        .ok_or_else(|| AppError::Database("rollup cutoff overflow".to_string()))?
-        .date_naive();
+        .date_naive()
+        .checked_sub_days(chrono::Days::new(
+            u64::try_from(retain_days)
+                .map_err(|_| AppError::Config("retain_days must be positive".into()))?,
+        ))
+        .ok_or_else(|| AppError::Database("rollup cutoff overflow".to_string()))?;
 
     // Use the *next* day's midnight so anything before it has fully been bucketed.
     let next_day = target_day
@@ -76,14 +79,10 @@ impl Database {
             return Ok(0);
         }
 
-        // 剪枝是不可逆的：明细一旦汇总删除，0 成本行就永远失去按 pricing_model
-        // 补价重算的机会（启动序列里 seed 定价先于 rollup、但启动回填在 rollup
-        // 之后；周期任务同理）。所以剪枝前先尽力回填一次。失败仅告警不阻断——
-        // 否则一行损坏的定价数据会永久卡死日志清理。
-        // 注意必须在 SAVEPOINT 之外调用：回填内部自己开顶层事务。
-        if let Err(e) = Self::backfill_missing_usage_costs_on_conn(&conn, None) {
-            log::warn!("Pre-prune cost backfill failed, pruning anyway: {e}");
-        }
+        // A database error during backfill must not trigger destructive cleanup.
+        drop(conn);
+        self.backfill_missing_usage_costs()?;
+        let conn = lock_conn!(self.conn);
 
         // Use a savepoint for atomicity
         conn.execute("SAVEPOINT rollup_prune;", [])
@@ -123,13 +122,14 @@ impl Database {
         // 明细行的这两列可能为 NULL（历史/手工数据），归一为 ''。
         let aggregation_sql = format!(
             "INSERT OR REPLACE INTO usage_daily_rollups
-                (date, app_type, provider_id, model, request_model, pricing_model,
+                (date, app_type, provider_id, model, request_model, pricing_model, data_source,
                  request_count, success_count,
                  input_tokens, output_tokens,
                  cache_read_tokens, cache_creation_tokens,
-                 input_token_semantics, total_cost_usd, avg_latency_ms)
+                 input_token_semantics, total_cost_usd, avg_latency_ms,
+                 estimated_requests, unpriced_requests, legacy_cost_requests)
             SELECT
-                d, a, p, m, rm, pm,
+                d, a, p, m, rm, pm, ds,
                 COALESCE(old.request_count, 0) + new_req,
                 COALESCE(old.success_count, 0) + new_succ,
                 COALESCE({fresh_old_input}, 0) + new_in,
@@ -137,38 +137,59 @@ impl Database {
                 COALESCE(old.cache_read_tokens, 0) + new_cr,
                 COALESCE(old.cache_creation_tokens, 0) + new_cc,
                 {INPUT_TOKEN_SEMANTICS_FRESH},
-                CAST(COALESCE(CAST(old.total_cost_usd AS REAL), 0) + new_cost AS TEXT),
+                decimal_add(old.total_cost_usd, new_cost),
                 CASE WHEN COALESCE(old.request_count, 0) + new_req > 0
                     THEN (COALESCE(old.avg_latency_ms, 0) * COALESCE(old.request_count, 0)
                           + new_lat * new_req)
                          / (COALESCE(old.request_count, 0) + new_req)
-                    ELSE 0 END
+                    ELSE 0 END,
+                COALESCE(old.estimated_requests,0)+agg.estimated_requests,
+                COALESCE(old.unpriced_requests,0)+agg.unpriced_requests,
+                COALESCE(old.legacy_cost_requests,0)+agg.legacy_cost_requests
             FROM (
                 SELECT
                     date(l.created_at, 'unixepoch', 'localtime') as d,
                     l.app_type as a, l.provider_id as p, l.model as m,
                     COALESCE(l.request_model, '') as rm,
                     COALESCE(l.pricing_model, '') as pm,
+                    COALESCE(l.data_source, 'proxy') as ds,
                     COUNT(*) as new_req,
                     SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END) as new_succ,
                     COALESCE(SUM({fresh_detail_input}), 0) as new_in,
                     COALESCE(SUM(l.output_tokens), 0) as new_out,
                     COALESCE(SUM(l.cache_read_tokens), 0) as new_cr,
                     COALESCE(SUM(l.cache_creation_tokens), 0) as new_cc,
-                    COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) as new_cost,
-                    COALESCE(AVG(l.latency_ms), 0) as new_lat
+                    decimal_sum(l.total_cost_usd) as new_cost,
+                    COALESCE(AVG(l.latency_ms), 0) as new_lat, {DETAIL_COST_COUNTS}
                 FROM proxy_request_logs l
                 WHERE l.created_at < ?1 AND {effective_filter}
-                GROUP BY d, a, p, m, rm, pm
+                GROUP BY d, a, p, m, rm, pm, ds
             ) agg
             LEFT JOIN usage_daily_rollups old
                 ON old.date = agg.d AND old.app_type = agg.a
                 AND old.provider_id = agg.p AND old.model = agg.m
-                AND old.request_model = agg.rm AND old.pricing_model = agg.pm"
+                AND old.request_model = agg.rm AND old.pricing_model = agg.pm AND old.data_source = agg.ds"
         );
 
         conn.execute(&aggregation_sql, [cutoff])
             .map_err(|e| AppError::Database(format!("Rollup aggregation failed: {e}")))?;
+
+        // Store only unpriced *effective* usage alongside its archive bucket.
+        // Publishing the amount and removing this row share one transaction.
+        conn.execute(&format!(
+            "INSERT INTO usage_cost_pending(
+                request_id,date,app_type,provider_id,model,request_model,pricing_model,data_source,
+                input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,cache_creation_1h_tokens,
+                input_token_semantics,cost_multiplier,pricing_tier,created_at)
+             SELECT l.request_id,date(l.created_at,'unixepoch','localtime'),l.app_type,l.provider_id,
+                l.model,l.request_model,l.pricing_model,COALESCE(l.data_source,'proxy'),
+                l.input_tokens,l.output_tokens,l.cache_read_tokens,l.cache_creation_tokens,l.cache_creation_1h_tokens,
+                l.input_token_semantics,l.cost_multiplier,l.pricing_tier,l.created_at
+             FROM proxy_request_logs l WHERE l.created_at<?1 AND {effective_filter}
+               AND l.cost_origin IN ('unknown','estimated') AND l.native_cost_usd IS NULL
+               AND CAST(l.total_cost_usd AS REAL)=0 AND CAST(l.cost_multiplier AS REAL)>0
+               AND (l.input_tokens>0 OR l.output_tokens>0 OR l.cache_read_tokens>0 OR l.cache_creation_tokens>0)"
+        ),[cutoff])?;
 
         // Ensure legacy session rows created before durable dedup tombstones
         // cannot be re-imported if an archived session file is touched later.
@@ -178,10 +199,18 @@ impl Database {
             "INSERT OR IGNORE INTO session_usage_dedup (data_source, request_id, semantic_id, has_entry_id)
              SELECT data_source, request_id, request_id, 1
              FROM proxy_request_logs
-             WHERE created_at < ?1 AND data_source IN ('gemini_session', 'grok_session')",
+             WHERE created_at < ?1 AND data_source IN ('gemini_session', 'grok_session', 'session_log',
+                          'codex_session', 'opencode_session','agy_session')",
             [cutoff],
         )
         .map_err(|e| AppError::Database(format!("Recording session dedup tombstones failed: {e}")))?;
+
+        conn.execute(
+            "INSERT OR REPLACE INTO agy_proxy_attribution(request_id,provider_id,created_at)
+             SELECT request_id,provider_id,created_at FROM proxy_request_logs
+             WHERE created_at < ?1 AND data_source='agy_session' AND provider_id!='_agy_session'",
+            [cutoff],
+        )?;
 
         // INSERT uses the effective-log filter to exclude duplicate session rows.
         // DELETE intentionally prunes all old details so those duplicates are discarded.

@@ -17,7 +17,7 @@ import {
 } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 import { useUsageFirstDate } from "@/lib/query/usage";
-import { getUsageRangePresetLabel, resolveUsageRange } from "@/lib/usageRange";
+import { getUsageRangePresetLabel, resolveUsageRange, withLocalMinute } from "@/lib/usageRange";
 import { getLocaleFromLanguage } from "./format";
 import type { UsageRangePreset, UsageRangeSelection } from "@/types/usage";
 
@@ -91,15 +91,6 @@ function parseDateInput(value: string, field: DraftField): number | null {
   return getDayBoundaryTs(date, field);
 }
 
-function parseTimeInput(ts: number, value: string): number {
-  const [h, min] = value.split(":").map(Number);
-  if (!Number.isFinite(h) || !Number.isFinite(min)) return ts;
-  const base = fromTs(ts);
-  return toTs(
-    new Date(base.getFullYear(), base.getMonth(), base.getDate(), h, min),
-  );
-}
-
 function setDateKeepTime(ts: number, day: Date): number {
   const base = fromTs(ts);
   return toTs(
@@ -126,7 +117,7 @@ function parseLocalDayStart(value: string | null | undefined): number | null {
 function endOfTodayTs(): number {
   const now = new Date();
   return toTs(
-    new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59),
+    new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59),
   );
 }
 
@@ -146,7 +137,7 @@ function getCalendarDays(month: Date): Date[] {
 function resolveCalendarRange(selection: UsageRangeSelection) {
   const r = resolveUsageRange(selection);
   if (selection.preset !== "all") return r;
-  return { startDate: r.endDate - 30 * 24 * 60 * 60, endDate: r.endDate };
+  return resolveUsageRange({ preset: "30d" }, r.endDate * 1000);
 }
 
 export function UsageDateRangePicker({
@@ -409,7 +400,7 @@ export function UsageDateRangePicker({
             value={fmtTime(ts)}
             onChange={(e) => {
               if (isEndLive) return;
-              setTs(parseTimeInput(ts, e.target.value));
+              setTs(withLocalMinute(ts, e.target.value, field));
               setError(null);
             }}
             onFocus={() => {

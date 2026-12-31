@@ -64,11 +64,12 @@ fn create_legacy_nullable_logs_table(conn: &Connection) -> Result<(), AppError> 
                 status_code INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
                 data_source TEXT,
+                session_id TEXT,
                 input_token_semantics INTEGER NOT NULL DEFAULT 0
             )",
         [],
     )?;
-    Ok(())
+    install_usage_matches(conn)
 }
 
 #[test]
@@ -484,7 +485,8 @@ fn test_matching_proxy_log_matches_codex_request_model_alias() -> Result<(), App
     assert!(should_skip_session_insert(
         &conn,
         "codex-session-alias",
-        &key
+        &key,
+        None
     )?);
 
     conn.execute(
@@ -583,7 +585,8 @@ fn test_matching_proxy_log_matches_claude_request_model_after_response_rewrite(
     assert!(should_skip_session_insert(
         &conn,
         "session:msg_rewritten",
-        &key
+        &key,
+        None
     )?);
 
     // 无效 request_model（空或 unknown）不能放宽匹配
@@ -658,12 +661,14 @@ fn test_matching_proxy_log_matches_claude_request_model_after_response_rewrite(
     assert!(should_skip_session_insert(
         &conn,
         "session:msg_proxied",
-        &distinct_native
+        &distinct_native,
+        None
     )?);
     assert!(!should_skip_session_insert(
         &conn,
         "session:msg_native",
-        &distinct_native
+        &distinct_native,
+        None
     )?);
 
     insert_usage_log(
@@ -731,7 +736,8 @@ fn test_matching_proxy_log_matches_codex_prefix_model() -> Result<(), AppError> 
     assert!(should_skip_session_insert(
         &conn,
         "codex-session-prefix",
-        &key
+        &key,
+        None
     )?);
 
     // 如果代理的 request_model 带有前缀，而实际 model 被路由改写，也能识别
@@ -775,7 +781,8 @@ fn test_matching_proxy_log_matches_codex_prefix_model() -> Result<(), AppError> 
     assert!(should_skip_session_insert(
         &conn,
         "codex-session-prefix",
-        &key
+        &key,
+        None
     )?);
 
     // 模型名不同则不误伤
@@ -2284,6 +2291,15 @@ fn test_provider_and_model_filters_cover_detail_and_rollup() -> Result<(), AppEr
 
     // ⑥ 模型统计 + Provider 过滤：只剩 Packy 名下的模型。
     let model_stats = db.get_model_stats(None, None, None, Some("Packy"), None)?;
+    let options = db.get_usage_filter_options(None, None, None, Some("Packy"))?;
+    assert_eq!(options.providers.get("Packy"), Some(&7));
+    assert_eq!(
+        options.models,
+        model_stats
+            .iter()
+            .map(|x| (x.model.clone(), x.request_count))
+            .collect()
+    );
     let models: Vec<&str> = model_stats.iter().map(|m| m.model.as_str()).collect();
     assert!(models.contains(&"claude-sonnet-4-6"));
     assert!(models.contains(&"real-model"));
@@ -2333,8 +2349,7 @@ fn test_provider_and_model_filters_cover_detail_and_rollup() -> Result<(), AppEr
 }
 
 #[test]
-fn test_get_usage_summary_includes_end_day_rollup_for_minute_precision_end_time(
-) -> Result<(), AppError> {
+fn summary_requires_the_whole_last_minute_to_include_a_daily_archive() -> Result<(), AppError> {
     let db = Database::memory()?;
     let start = local_ts(2024, 1, 1, 0, 0, 0);
     let end = local_ts(2024, 1, 2, 23, 59, 0);
@@ -2385,7 +2400,17 @@ fn test_get_usage_summary_includes_end_day_rollup_for_minute_precision_end_time(
         )?;
     }
 
-    let summary = db.get_usage_summary(Some(start), Some(end), Some("claude"), None, None)?;
+    let partial = db.get_usage_summary(Some(start), Some(end), Some("claude"), None, None)?;
+    assert_eq!(partial.total_requests, 10);
+    assert!(
+        db.get_usage_filter_options(Some(start), Some(end), Some("claude"), None)?
+            .partial_archive
+    );
+    let summary = db.get_usage_summary(Some(start), Some(end + 59), Some("claude"), None, None)?;
+    assert!(
+        !db.get_usage_filter_options(Some(start), Some(end + 59), Some("claude"), None)?
+            .partial_archive
+    );
     assert_eq!(summary.total_requests, 30);
     assert_eq!(summary.total_input_tokens, 3000);
     assert_eq!(summary.total_output_tokens, 1500);
@@ -5231,7 +5256,10 @@ fn test_range_filter_dedups_codex_request_model_alias() -> Result<(), AppError> 
         )?;
 
         let filter = effective_usage_log_filter_for_range(&conn, "l", None, None)?;
-        assert!(filter.contains("rowid NOT IN"), "应走 JOIN 写法: {filter}");
+        assert!(
+            filter.contains("usage_proxy_matches"),
+            "应复用已记录的配对: {filter}"
+        );
         let kept: Vec<String> = conn
             .prepare(&format!(
                 "SELECT request_id FROM proxy_request_logs l WHERE {filter} ORDER BY request_id"
@@ -5887,6 +5915,323 @@ fn request_logs_show_codex_persistent_mode_for_disabled_effort() -> Result<(), A
         for effort in [log.reasoning_effort, detail.reasoning_effort] {
             assert_eq!(effort.as_deref(), Some(expected), "{}", log.request_id);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn proxy_pairs_are_one_to_one_even_across_retention_and_midnight() -> Result<(), AppError> {
+    let cutoff = (Local::now().date_naive() - chrono::Days::new(29))
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_local_timezone(Local)
+        .earliest()
+        .unwrap()
+        .timestamp();
+    for reverse in [false, true] {
+        for direction in [1, -1] {
+            let db = Database::memory()?;
+            let mut rows = [
+                ("p", "proxy", "same", cutoff - direction * 5),
+                ("other", "session_log", "different", cutoff + direction * 4),
+                ("s", "session_log", "same", cutoff + direction * 5),
+            ];
+            if reverse {
+                rows.reverse();
+            }
+            for (id, source, session, ts) in rows {
+                lock_conn!(db.conn).execute(
+                    "INSERT INTO proxy_request_logs(request_id,provider_id,app_type,model,input_tokens,output_tokens,latency_ms,status_code,created_at,data_source,session_id,total_cost_usd)
+                    VALUES(?1,'p','claude','m',15,2,1,200,?2,?3,?4,'1.25')",
+                    params![id,ts,source,session],
+                )?;
+            }
+            assert_eq!(db.get_request_logs(&LogFilters::default(), 0, 10)?.total, 2);
+            assert_eq!(
+                lock_conn!(db.conn).query_row(
+                    "SELECT session_request_id FROM usage_proxy_matches WHERE proxy_request_id='p'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "s"
+            );
+            for days in [30, 30, 28] {
+                db.rollup_and_prune(days)?;
+                let summary = db.get_usage_summary(None, None, None, None, None)?;
+                assert_eq!(summary.total_requests, 2);
+                assert_eq!(summary.total_cost.parse::<f64>().unwrap(), 2.50);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_receipts_outlive_details_and_match_only_the_original_id() -> Result<(), AppError> {
+    let db = Database::memory()?;
+    for (app, source, id) in [
+        ("claude", "session_log", "session:a"),
+        ("opencode", "opencode_session", "opencode:a"),
+        ("codex", "codex_session", "codex:a"),
+    ] {
+        insert_usage_log(
+            &lock_conn!(db.conn),
+            id,
+            app,
+            "p",
+            "m",
+            source,
+            100000,
+            10,
+            2,
+            0,
+            0,
+            200,
+            "1.0",
+        )?;
+        db.rollup_and_prune(30)?;
+        let key = DedupKey {
+            app_type: app,
+            data_source: source,
+            model: "m",
+            input_tokens: 10,
+            output_tokens: 2,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            created_at: 100000,
+        };
+        let conn = lock_conn!(db.conn);
+        assert!(should_skip_session_insert(&conn, id, &key, None)?);
+        assert!(!should_skip_session_insert(&conn, "new-id", &key, None)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn request_reads_and_explicit_backfill_respect_native_and_free_amounts() -> Result<(), AppError> {
+    let db = Database::memory()?;
+    let changes = {
+        let conn = lock_conn!(db.conn);
+        for (id, cost) in [
+            ("native-zero", "0"),
+            ("native-paid", "3.75"),
+            ("pending", "0"),
+            ("free", "0"),
+        ] {
+            insert_usage_log(
+                &conn,
+                id,
+                "mcode",
+                "p",
+                "gpt-5.5",
+                "mcode_session",
+                1700000000,
+                1000000,
+                200,
+                0,
+                0,
+                200,
+                cost,
+            )?;
+        }
+        conn.execute_batch("UPDATE proxy_request_logs SET cost_origin='native',native_cost_usd=total_cost_usd WHERE request_id LIKE 'native-%';
+             UPDATE proxy_request_logs SET cost_multiplier='0' WHERE request_id='free';")?;
+        connection_total_changes(&conn)?
+    };
+    for _ in 0..2 {
+        assert_eq!(db.get_recent_requests(&LogFilters::default())?.len(), 4);
+        assert_eq!(db.get_request_logs(&LogFilters::default(), 0, 10)?.total, 4);
+        assert_eq!(
+            db.get_request_detail("pending")?.unwrap().total_cost_usd,
+            "0"
+        );
+        assert_eq!(
+            db.get_request_detail("native-zero")?.unwrap().cost_origin,
+            "native"
+        );
+        assert_eq!(db.get_request_detail("free")?.unwrap().cost_origin, "free");
+    }
+    assert_eq!(connection_total_changes(&lock_conn!(db.conn))?, changes);
+    assert_eq!(db.backfill_missing_usage_costs()?, 1);
+    assert_eq!(db.backfill_missing_usage_costs()?, 0);
+    assert_eq!(
+        db.get_request_detail("native-paid")?
+            .unwrap()
+            .total_cost_usd,
+        "3.75"
+    );
+    assert_eq!(
+        db.get_request_detail("native-zero")?
+            .unwrap()
+            .total_cost_usd,
+        "0"
+    );
+    assert_eq!(
+        db.get_request_detail("pending")?.unwrap().cost_origin,
+        "estimated"
+    );
+    Ok(())
+}
+
+#[test]
+fn pagination_sees_external_insert_filter_change_and_delete_without_waiting() -> Result<(), AppError>
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("usage.db");
+    let db = Database {
+        db_path: Some(path.clone()),
+        conn: std::sync::Mutex::new(Connection::open(&path)?),
+        log_count_cache: Default::default(),
+    };
+    db.create_tables()?;
+    let other = Connection::open(path)?;
+    let filters = LogFilters {
+        app_type: Some("claude".into()),
+        ..Default::default()
+    };
+    for i in 0..3 {
+        insert_usage_log(
+            &other,
+            &format!("x{i}"),
+            "claude",
+            "p",
+            "m",
+            "proxy",
+            1000 + i,
+            10,
+            1,
+            0,
+            0,
+            200,
+            "1.23",
+        )?;
+        let page = db.get_request_logs(&filters, 0, 2)?;
+        assert_eq!(page.total, i as u32 + 1);
+    }
+    assert_eq!(db.get_request_logs(&filters, 1, 2)?.data.len(), 1);
+    other.execute(
+        "UPDATE proxy_request_logs SET app_type='codex' WHERE request_id='x2'",
+        [],
+    )?;
+    let page = db.get_request_logs(&filters, 1, 2)?;
+    assert_eq!((page.total, page.data.len()), (2, 0));
+    other.execute("DELETE FROM proxy_request_logs", [])?;
+    let page = db.get_request_logs(&filters, 0, 2)?;
+    assert_eq!((page.total, page.data.len()), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn archived_day_trends_and_summary_agree_including_caches() -> Result<(), AppError> {
+    let db = Database::memory()?;
+    let start = local_ts(2023, 5, 10, 0, 0, 0);
+    let next = local_ts(2023, 5, 11, 0, 0, 0);
+    {
+        let conn = lock_conn!(db.conn);
+        conn.execute("INSERT INTO usage_daily_rollups(date,app_type,provider_id,model,request_count,success_count,
+            input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,total_cost_usd,avg_latency_ms)
+            VALUES ('2023-05-10','claude','p','m',4,3,40,50,110,150,'2.50',120)",[])?;
+        insert_usage_log(
+            &conn, "current", "claude", "p", "m", "proxy", next, 15, 8, 90, 130, 200, "1.25",
+        )?;
+        insert_usage_log(
+            &conn,
+            "before",
+            "claude",
+            "p",
+            "m",
+            "proxy",
+            start - 1,
+            2,
+            1,
+            0,
+            0,
+            200,
+            "1",
+        )?;
+    }
+    for (from, to, count, partial) in [
+        (start, next - 1, 4, false),
+        (start, next - 60, 0, true),
+        (start, next - 2, 0, true),
+        (start + 60, next - 1, 0, true),
+        (start, next, 5, false),
+        (next, next, 1, false),
+        (next, next - 1, 0, false),
+    ] {
+        let stats = db.get_daily_trends(Some(from), Some(to), None, None, None)?;
+        let summary = db.get_usage_summary(Some(from), Some(to), None, None, None)?;
+        assert_eq!(summary.total_requests, count);
+        assert_eq!(stats.iter().map(|s| s.request_count).sum::<u64>(), count);
+        assert_eq!(
+            stats.iter().map(|s| s.total_tokens).sum::<u64>(),
+            summary.real_total_tokens
+        );
+        assert_eq!(stats.iter().any(|s| s.partial_archive), partial);
+        if count == 4 {
+            assert_eq!(stats.len(), 1);
+            assert!(stats[0].calendar_day);
+        }
+    }
+    let options = db.get_usage_filter_options(Some(start), Some(next), None, None)?;
+    assert_eq!(options.apps, ["claude"]);
+    assert_eq!(options.providers.values().sum::<u64>(), 5);
+    assert_eq!(options.models.get("m"), Some(&5));
+    Ok(())
+}
+
+#[test]
+fn historical_rollups_isolate_only_potential_replays_without_assuming_other_days(
+) -> Result<(), AppError> {
+    for (app, source, provider) in [
+        ("claude", "session_log", "_session"),
+        ("opencode", "opencode_session", "_opencode_session"),
+    ] {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        conn.execute("INSERT INTO usage_daily_rollups(date,app_type,provider_id,model,data_source,request_count)
+         VALUES(date(1700000000,'unixepoch','localtime'),?1,?2,'m','legacy_'||?3,1)",params![app,provider,source])?;
+        let key = DedupKey {
+            app_type: app,
+            data_source: source,
+            model: "m",
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            created_at: 1700000000,
+        };
+        for _ in 0..2 {
+            assert!(should_skip_session_insert(
+                &conn,
+                "from-moved-log",
+                &key,
+                None
+            )?);
+        }
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM usage_legacy_review", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        assert!(!should_skip_session_insert(
+            &conn,
+            "other-model",
+            &DedupKey {
+                model: "other",
+                ..key
+            },
+            None
+        )?);
+        assert!(!should_skip_session_insert(
+            &conn,
+            "new-day",
+            &DedupKey {
+                created_at: key.created_at + 90000,
+                ..key
+            },
+            None
+        )?);
     }
     Ok(())
 }

@@ -29,17 +29,10 @@ pub fn get_home_dir() -> PathBuf {
         })
 }
 
+/// The writable root is always owned by Lite. Never select a different
+/// destination merely because the full application started in the meantime.
 pub fn get_app_config_dir() -> PathBuf {
-    let home = get_home_dir();
-    let legacy_dir = home.join(".cc-switch");
-    if legacy_dir.join("cc-switch.db").exists() {
-        return legacy_dir;
-    }
-    let lite_dir = home.join(".cc-switch-lite");
-    if !lite_dir.exists() {
-        let _ = fs::create_dir_all(&lite_dir);
-    }
-    lite_dir
+    get_home_dir().join(".cc-switch-lite")
 }
 
 pub fn get_claude_config_dir() -> PathBuf {

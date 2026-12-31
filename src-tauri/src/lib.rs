@@ -1,3 +1,7 @@
+#[cfg(all(test, target_os = "windows", target_env = "gnu"))]
+#[link(name = "resource", kind = "static", modifiers = "-bundle")]
+unsafe extern "C" {}
+
 pub mod auto_launch;
 pub mod claude_desktop_config;
 pub mod codex_config;
@@ -20,50 +24,23 @@ mod test_support;
 pub mod tray;
 pub mod usage_events;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
 
 use crate::database::Database;
 use crate::store::AppState;
 
-/// 记录本次是否由静默自启拉起，仅用于查询。窗口的创建和唤回不依赖此标记。
-static SILENT_STARTUP: AtomicBool = AtomicBool::new(false);
-
-/// 静默启动时不弹主窗口，只留托盘。
-pub fn is_silent_startup() -> bool {
-    SILENT_STARTUP.load(Ordering::Relaxed)
-}
-
 /// 剪枝和会话扫描共用同一把锁，避免一边写入历史行、一边把 30 天前的明细删掉。
 async fn prune_usage_logs(db: Arc<Database>) {
     let _guard = services::session_usage::session_sync_mutex().lock().await;
-    let _ = tauri::async_runtime::spawn_blocking(move || match db.rollup_and_prune(30) {
-        Ok(pruned) if pruned > 0 => log::info!("历史用量日志已聚合剪枝: {pruned} 条"),
-        Ok(_) => {}
-        Err(error) => log::warn!("历史用量日志聚合与清理失败: {error}"),
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        match db.rollup_and_prune(database::DETAIL_RETENTION_DAYS) {
+            Ok(pruned) if pruned > 0 => log::info!("历史用量日志已聚合剪枝: {pruned} 条"),
+            Ok(_) => {}
+            Err(error) => log::warn!("历史用量日志聚合与清理失败: {error}"),
+        }
     })
     .await;
-}
-
-pub fn reconcile_auto_launch(settings: &settings::AppSettings) {
-    if settings.launch_on_startup {
-        if let Err(e) = auto_launch::enable_auto_launch(settings.silent_startup) {
-            log::warn!("开机自启同步登记失败: {e}");
-        } else {
-            log::info!(
-                "开机自启已自动对齐同步（silent={}）",
-                settings.silent_startup
-            );
-        }
-    } else {
-        // 如果数据库设置未开启开机自启，但系统里存在旧的启动项，则清理掉
-        if let Ok(true) = auto_launch::is_auto_launch_enabled() {
-            if let Err(e) = auto_launch::disable_auto_launch() {
-                log::warn!("开机自启清理失败: {e}");
-            }
-        }
-    }
 }
 
 pub fn run() {
@@ -84,11 +61,11 @@ pub fn run() {
                 .build(),
         )
         // 拦截关闭：按设置决定隐到托盘后台常驻，还是直接退出进程
+        .on_menu_event(|app, event| tray::handle_menu_event(app, &event.id.0))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "float_bar" {
                     api.prevent_close();
-                    let _ = window.hide();
                     let app = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
                         if let Err(error) = float_bar::toggle_float_bar(app, Some(false)).await {
@@ -98,16 +75,10 @@ pub fn run() {
                     return;
                 }
 
-                let minimize_to_tray = window
-                    .try_state::<AppState>()
-                    .map(|state| match settings::get_settings_from_db(&state.db) {
-                        Ok(settings) => settings.minimize_to_tray_on_close,
-                        Err(error) => {
-                            log::warn!("读取关窗设置失败，保持在托盘: {error}");
-                            true
-                        }
-                    })
-                    .unwrap_or(true);
+                let minimize_to_tray = window.app_handle().tray_by_id(tray::TRAY_ID).is_some()
+                    && window
+                        .try_state::<AppState>()
+                        .is_some_and(|state| state.settings().minimize_to_tray_on_close);
 
                 if minimize_to_tray {
                     api.prevent_close();
@@ -175,25 +146,21 @@ pub fn run() {
                     return Err(message.into());
                 }
             };
-            app.manage(AppState::new(db.clone()));
-
-            // 静默启动要同时满足两点：设置里开着静默，且本次确实由开机自启拉起来
-            // （命令行带 --silent）。这样用户手动双击图标时总能看见窗口，不会因为
-            // 开着静默就再也打不开界面。
-            let settings = match settings::get_settings_from_db(&db) {
-                Ok(settings) => settings,
-                Err(error) => {
-                    log::error!("读取设置失败，本次使用默认值且不会写回: {error}");
-                    settings::AppSettings::default()
-                }
-            };
+            if let Err(e) = services::model_pricing::sync_local_model_pricing(&db) {
+                log::warn!("读取本地价格覆盖项失败，沿用数据库价格: {e}");
+            }
+            let state = AppState::new(db.clone()).map_err(|error| {
+                use tauri_plugin_dialog::DialogExt;
+                let message = format!("读取设置失败，启动项未变更: {error}");
+                app.dialog()
+                    .message(&message)
+                    .title("CC Switch Lite")
+                    .blocking_show();
+                message
+            })?;
+            let settings = state.settings();
+            app.manage(state.clone());
             let silent = settings.silent_startup && auto_launch::started_with_silent_arg();
-            SILENT_STARTUP.store(silent, Ordering::Relaxed);
-
-            // 开机自启按设置对账：升级后安装路径可能变了，这里把启动项改写到当前
-            // 路径；用户已经手动取消了自启（设置里仍为 true 但系统里没了）时不强推
-            // 回来，避免和用户在任务管理器里的选择打架。
-            reconcile_auto_launch(&settings);
 
             // 托盘要在 AppState 之后建：菜单文案按数据库里的界面语言取
             let tray_ready = tray::create_tray(app.handle())
@@ -203,7 +170,11 @@ pub fn run() {
                 .is_ok();
 
             // 初始化桌面悬浮顶栏/侧栏窗口
-            float_bar::setup_float_bar(app.handle());
+            if settings.float_bar_enabled {
+                if let Err(e) = float_bar::create_float_bar(app.handle()) {
+                    log::error!("创建悬浮条失败: {e}");
+                }
+            }
 
             if silent && tray_ready {
                 log::info!("静默启动：按需创建主窗口");
@@ -211,26 +182,24 @@ pub fn run() {
                 tray::show_main_window(app.handle());
             }
 
-            let sync_db = db.clone();
+            let price_db = db.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = services::model_pricing::sync_catalog(price_db, false).await {
+                    log::warn!("启动定价同步失败: {e}");
+                }
+            });
+            let startup_state = state.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-                let settings_db = sync_db.clone();
-                let auto_sync = tauri::async_runtime::spawn_blocking(move || {
-                    settings::get_settings_from_db(&settings_db)
-                        .map(|settings| settings.session_auto_sync_enabled)
-                        .unwrap_or(false)
-                })
-                .await
-                .unwrap_or(false);
-                if !auto_sync {
+                if !startup_state.settings().session_auto_sync_enabled {
                     log::info!("startup session scan skipped because automatic sync is disabled");
                     return;
                 }
-                let _guard = services::session_usage::session_sync_mutex().lock().await;
-                let _ = tauri::async_runtime::spawn_blocking(move || {
-                    services::session_usage::sync_all_unlocked(&sync_db)
-                })
-                .await;
+                if services::session_usage::last_sync_completed_at().is_none() {
+                    if let Err(e) = startup_state.scan().await {
+                        log::warn!("启动扫描失败: {e}");
+                    }
+                }
             });
 
             // 启动后异步执行一次历史用量日志聚合与清理（30天前明细汇总进 rollups 并删除，抑制数据库无限膨胀）
@@ -256,34 +225,13 @@ pub fn run() {
                         prune_usage_logs(ticker_db.clone()).await;
                     }
 
-                    let settings_db = ticker_db.clone();
-                    let settings = match tauri::async_runtime::spawn_blocking(move || {
-                        settings::get_settings_from_db(&settings_db)
-                    })
-                    .await
-                    {
-                        Ok(Ok(settings)) => settings,
-                        Ok(Err(error)) => {
-                            log::warn!("读取同步设置失败，跳过本轮: {error}");
-                            continue;
-                        }
-                        Err(error) => {
-                            log::warn!("读取同步设置任务失败，跳过本轮: {error}");
-                            continue;
-                        }
-                    };
+                    let settings = state.settings();
                     if settings.session_auto_sync_enabled {
                         let interval_ms = settings.usage_dashboard_refresh_interval_ms.max(5000);
                         if scheduled.duration_since(last_sync).as_millis() as u64 >= interval_ms {
                             last_sync = scheduled;
-                            let scan_db = ticker_db.clone();
-                            if let Ok(_guard) =
-                                services::session_usage::session_sync_mutex().try_lock()
-                            {
-                                let _ = tauri::async_runtime::spawn_blocking(move || {
-                                    services::session_usage::sync_all_unlocked(&scan_db)
-                                })
-                                .await;
+                            if let Err(e) = state.scan().await {
+                                log::warn!("定时扫描失败: {e}");
                             }
                         }
                     }
@@ -293,10 +241,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::usage::get_usage_summary,
             commands::usage::get_usage_summary_by_app,
             commands::usage::get_usage_trends,
             commands::usage::get_usage_first_date,
+            commands::usage::get_usage_filter_options,
+            commands::usage::get_usage_storage_info,
             commands::usage::get_provider_stats,
             commands::usage::get_model_stats,
             commands::usage::get_request_logs,
@@ -304,11 +253,12 @@ pub fn run() {
             commands::usage::get_request_detail,
             commands::usage::get_model_pricing,
             commands::usage::update_model_pricing,
-            commands::usage::update_model_pricing_batch,
+            commands::usage::reload_local_pricing,
             commands::usage::delete_model_pricing,
             commands::usage::get_models_dev_sync_config,
             commands::usage::save_models_dev_sync_config,
-            commands::usage::record_models_dev_sync_result,
+            commands::usage::get_models_dev_catalog,
+            commands::usage::sync_models_dev_pricing,
             commands::usage::sync_session_usage,
             commands::usage::get_session_usage_last_sync,
             commands::usage::rebuild_codex_usage,
@@ -317,15 +267,12 @@ pub fn run() {
             commands::settings::save_settings,
             commands::settings::set_auto_launch,
             commands::settings::get_auto_launch_status,
-            commands::misc::is_silent_startup,
             tray::release_hidden_main,
-            commands::misc::open_dir,
             commands::misc::open_app_config_dir,
             commands::misc::set_window_theme,
             float_bar::set_float_bar_expanded,
             float_bar::toggle_float_bar,
             float_bar::release_hidden_float,
-            float_bar::reposition_float_bar,
             float_bar::open_main_window_from_float,
         ])
         .build(tauri::generate_context!())

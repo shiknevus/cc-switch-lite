@@ -5,7 +5,10 @@ import { invoke } from "@tauri-apps/api/core";
 import "./index.css";
 import { syncLanguageFromSettings } from "./i18n";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { queryClient, useSettingsQuery } from "@/lib/query";
+import { acceptSettings, queryClient, useSettingsQuery } from "@/lib/query";
+import { MODELS_DEV_SYNC_CONFIG_QUERY_KEY } from "@/lib/modelsDev";
+import { usageKeys } from "@/lib/query/usage";
+import type { Settings } from "@/types";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { installGlobalErrorHandlers } from "@/lib/frontendLogger";
@@ -36,27 +39,26 @@ if (float) {
   initializeWindowActivity();
 }
 
-// The startup pricing check also runs when the app starts straight into the tray.
-const pricingReady = float ? import("./lib/modelsDevAutoSync")
-  .then(({ syncModelsDevPricingOnStartup }) => syncModelsDevPricingOnStartup())
-  .catch((error) => console.debug("Startup pricing sync failed", error)) : null;
-
 function LocalizedWindow() {
   const { data } = useSettingsQuery();
   React.useEffect(() => {
     syncLanguageFromSettings(data?.language);
   }, [data?.language]);
   React.useEffect(() => {
-    if (!pricingReady || data?.floatBarEnabled !== false) return;
-    let cancelled = false;
-    void pricingReady.then(() => {
-      if (!cancelled) return invoke("release_hidden_float");
-    }).catch((error) => console.debug("Could not release hidden float bar", error));
-    return () => { cancelled = true; };
+    if (float && data?.floatBarEnabled === false) {
+      void invoke("release_hidden_float").catch((error) =>
+        console.debug("Could not release hidden float bar", error),
+      );
+    }
   }, [data?.floatBarEnabled]);
-  useTauriEvent<{ language: string }>("app-language-changed", ({ language }) => {
-    syncLanguageFromSettings(language);
+  useTauriEvent<boolean>("model-pricing-changed", (pricesChanged) => {
+    void queryClient.invalidateQueries({ queryKey: MODELS_DEV_SYNC_CONFIG_QUERY_KEY });
+    if (pricesChanged) {
+      void queryClient.invalidateQueries({ queryKey: usageKeys.pricing() });
+      void queryClient.invalidateQueries({ queryKey: usageKeys.all });
+    }
   });
+  useTauriEvent<Settings>("settings-changed", acceptSettings);
   return (
     <React.Suspense fallback={null}>
       <WindowContent />

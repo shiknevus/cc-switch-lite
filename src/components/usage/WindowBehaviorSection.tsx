@@ -8,6 +8,8 @@ interface WindowBehaviorSectionProps {
   value: boolean;
   onChange: (next: boolean) => void;
   launchOnStartup: boolean;
+  startupDisabled?: boolean;
+  startupError?: string;
   onLaunchOnStartupChange: (next: boolean) => void;
   silentStartup: boolean;
   onSilentStartupChange: (next: boolean) => void;
@@ -56,6 +58,8 @@ export function WindowBehaviorSection({
   value,
   onChange,
   launchOnStartup,
+  startupDisabled,
+  startupError,
   onLaunchOnStartupChange,
   silentStartup,
   onSilentStartupChange,
@@ -84,6 +88,7 @@ export function WindowBehaviorSection({
         <ToggleRow
           label={t("settings.launchOnStartup")}
           help={t("settings.launchOnStartupDescription")}
+          disabled={startupDisabled}
           checked={launchOnStartup}
           onChange={onLaunchOnStartupChange}
         />
@@ -92,7 +97,7 @@ export function WindowBehaviorSection({
           help={t("settings.silentStartupDescription")}
           checked={silentStartup}
           onChange={onSilentStartupChange}
-          disabled={!launchOnStartup}
+          disabled={!launchOnStartup || startupDisabled}
         />
         <ToggleRow
           label={t("settings.floatBarEnabled", { defaultValue: "桌面悬浮顶栏" })}
@@ -112,6 +117,9 @@ export function WindowBehaviorSection({
           disabled={!floatBarEnabled}
         />
       </div>
+      {startupError && <p role="alert" className="px-3 text-caption text-red-500">
+        {t("settings.autoLaunchFailed", { error: startupError })}
+      </p>}
       <p className="m-0 mt-2 flex items-start gap-1.5 text-caption text-fg-3">
         <PanelTop aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
         {t("usage.windowBehavior.trayHint")}

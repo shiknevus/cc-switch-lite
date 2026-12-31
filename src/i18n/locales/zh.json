@@ -44,7 +44,7 @@
     "mini": "开启迷你常驻，移开鼠标后保留费用和 Token",
     "grip": "退出迷你常驻，恢复贴边指示条",
     "miniDisabled": "请先取消固定并开启贴边自动隐藏，再切换迷你模式",
-    "syncStatus": "上次同步新增 {{imported}} 条，{{errors}} 个错误",
+    "syncStatus": "最近扫描新增 {{imported}} 条，暂缓 {{deferredFiles}} 个文件，错误 {{errors}} 个",
     "allApps": "所有客户端",
     "appDetails": "查看 {{app}} 用量明细",
     "details": "查看所有客户端的输入、输出、缓存命中率和成功率",
@@ -68,7 +68,8 @@
     "rangeTodayHint": "今日零点以来的用量",
     "rangeSessionHint": "从现在开始统计用量",
     "rangeSessionActiveHint": "本次从 {{time}} 开始。点击重新计数，滚轮切换保留起点。",
-    "nextPage": "下一页"
+    "nextPage": "下一页",
+    "hideFailed": "关闭失败，悬浮条仍可使用。请重试。"
   },
   "header": {
     "windowClose": "关闭窗口",
@@ -266,7 +267,7 @@
       "configureTitle": "选择自动同步定价的模型",
       "disabled": "已关闭",
       "enableConfirmAction": "开启自动同步",
-      "enableConfirmMessage": "开启后，CC Switch 会在启动时定期从 models.dev 更新所选模型的价格（最多每 6 小时一次）。同一模型 ID 的软件内置价格和手动设置价格都会被覆盖。",
+      "enableConfirmMessage": "开启后，Lite 启动时会下载 models.dev 公开目录，成功后 6 小时内不再自动下载。手工价格和已删除模型会保留。",
       "enableConfirmTitle": "开启自动同步定价？",
       "enabled": "已开启",
       "lastError": "上次自动同步失败：{{error}}",
@@ -279,12 +280,16 @@
       "reloadLocalFile": "重新加载文件",
       "selectFiltered": "全选筛选结果（{{count}}）",
       "selectedCount": "已选择 {{count}} 个模型",
-      "selectionHint": "归一化模型 ID 相同的选项只会导入一次。",
+      "selectionHint": "同一模型优先采用手选项，再按发布日期从新到旧、完整 ID 升序选择。只列出输入和输出价格都完整的模型。",
       "selectionSaved": "自动定价同步选择已保存",
       "syncFailed": "定价同步失败：{{error}}",
       "syncNow": "立即同步",
-      "syncSuccess": "定价同步完成：检查 {{imported}} 个模型，更新 {{changed}} 个",
-      "title": "自动同步 models.dev 定价"
+      "syncSuccess": "采用 {{imported}} 个，更新 {{changed}} 个。跳过手工定价 {{protected}}、已删除 {{deleted}}、同名冲突 {{conflicts}}、价格不全 {{incomplete}}、目录未找到 {{unavailable}}。",
+      "title": "自动同步 models.dev 定价",
+      "manual": "已手工定价，同步会保留本地价格。",
+      "deleted": "已手动删除，同步会跳过。",
+      "activeSource": "当前定价来自 {{source}}",
+      "conflictPrice": "同名模型将采用 {{source}}，每百万输入 ${{input}}、输出 ${{output}}。"
     },
     "modelsDevDefaultHint": "默认展示最新发布的 {{shown}} 个模型（共 {{total}} 个），输入关键字可全量搜索",
     "modelsDevHint": "无需手动填写，可从 {{source}} 选择模型定价",
@@ -324,7 +329,7 @@
     "pricing": {
       "cacheWrite": "缓存写入",
       "commonIncluded": "含常用模型",
-      "costHelp": "每条请求按模型定价算成本：新增输入、输出、缓存命中、缓存写入各乘对应单价，再相加。",
+      "costHelp": "优先保留客户端记录的原价。估算费用按输入、输出、缓存读写和适用倍率计算。未定价的用量不计入金额，合计可能偏低。",
       "costHelpTitle": "成本怎么算",
       "deleteAria": "删除 {{name}} 的定价",
       "editAria": "编辑 {{name}} 的定价",
@@ -353,23 +358,23 @@
       "actionEllipsis": "重建 agy 用量",
       "completed": "重建完成：导入 {{imported}} 条，错误 {{errors}}，跳过 {{skipped}}",
       "confirmAction": "备份并重建",
-      "confirmMessage": "此操作会清除现有 Antigravity 会话明细与汇总，再从本地会话日志和原生数据库重新导入。\n\n已删除日志对应的历史将丢失。",
+      "confirmMessage": "先在临时库中重建 Antigravity 会话用量。校验成功后，Lite 会创建恢复点，再替换该来源的明细、汇总和进度。其他来源和原始日志保持不变。",
       "confirmTitle": "确认重建 Antigravity (agy) 用量",
       "description": "从本地会话日志和原生数据库重新构建 Antigravity (agy) 会话用量",
       "failed": "Antigravity (agy) 用量重建失败：{{error}}",
       "title": "Antigravity (agy) 用量维护",
-      "warning": "重建前会自动备份数据库。若本机会话记录已全部删除，对应历史将无法重新导入。"
+      "warning": "先校验源记录，再创建恢复点。遇到错误、暂缓、覆盖不足或并发修改时保留现有数据。"
     },
     "rebuildCodex": {
       "actionEllipsis": "重建 Codex 用量",
       "completed": "重建完成：导入 {{imported}} 条，错误 {{errors}}，疑似重复 {{suspected}}，暂缓文件 {{deferred}}",
       "confirmAction": "备份并重建",
-      "confirmMessage": "此操作会清除现有 Codex 会话明细与汇总，再从本地 Codex 日志重新导入。\n\n已删除日志对应的历史将丢失；缺少父 rollout 的 fork 会暂缓导入。",
+      "confirmMessage": "先在临时库中重建 Codex 会话用量。校验成功后，Lite 会创建恢复点，再替换该来源的明细、汇总和进度。其他来源和原始日志保持不变。",
       "confirmTitle": "确认重建 Codex 用量",
       "description": "从本地 rollout 日志重新构建 Codex 会话用量",
       "failed": "Codex 用量重建失败：{{error}}",
       "title": "Codex 用量维护",
-      "warning": "重建前会自动备份数据库。若源 JSONL 已删除，对应历史将无法重新导入。"
+      "warning": "先校验源记录，再创建恢复点。遇到错误、暂缓、覆盖不足或并发修改时保留现有数据。"
     },
     "refreshInterval": "会话日志扫描间隔",
     "refreshMenu": {
@@ -396,7 +401,8 @@
     "sessionSync": {
       "syncCompleted": "同步完成：新增 {{imported}} 条，扫描 {{files}} 个文件，错误 {{errors}}",
       "syncFailed": "会话用量同步失败：{{error}}",
-      "syncNow": "立即同步"
+      "syncNow": "立即同步",
+      "incomplete": "扫描未完成。已新增 {{imported}} 条，暂缓 {{deferred}} 个文件，遇到 {{errors}} 个错误，可立即重试。"
     },
     "sources": {
       "agyHelpTitle": "Antigravity (agy) 用量维护做什么",
@@ -417,7 +423,7 @@
     "speedHelpTitle": "输出速度",
     "speedSumHelp": "总输出 token ÷ 总生成耗时（按总量加权，非逐条平均）。",
     "speedSumHelpEstimated": "无路由数据时按日志估算，仅计 ≥ 200 token；Claude Code、Codex 优先只算推得出首字的请求并扣除等待，其余含等待（偏低）",
-    "speedSumHelpRouted": "仅计输出 ≥ 100 token 的请求",
+    "speedSumHelpRouted": "仅统计有首字记录的成功明细，输出 ≥ 100 token、生成 ≥ 100 ms，排除超过 10,000 tok/s 的异常值。",
     "speedSumHelpTitle": "输出速度",
     "speedValue": "{{value}} tok/s",
     "startTime": "开始时间",
@@ -464,6 +470,48 @@
       "autoLaunchHint": "开机自启会把本程序登记到系统启动项里；勾选「静默启动」后开机时只驻留托盘、不弹主窗口。手动双击图标启动时始终会显示窗口。",
       "trayHint": "关闭主窗口后会留在系统托盘继续后台同步用量；左键单击托盘图标唤回窗口，右键单击打开菜单。"
     },
-    "withMultiplier": "含倍率"
+    "withMultiplier": "含倍率",
+    "staleData": "刷新失败，当前显示 {{time}} 的数据。",
+    "queryFailed": "加载失败，请重试。",
+    "partialArchive": "归档只保留每日合计。所选时段未覆盖整天，该日的归档量已从汇总和趋势中排除。",
+    "cacheWrite1h": "其中 1 小时缓存写入",
+    "costSource": "计价依据",
+    "origin": {
+      "native": "客户端记录",
+      "estimated": "按模型价格估算",
+      "legacy": "历史记录，计价来源不详",
+      "free": "已确认零费用",
+      "unknown": "计价信息不足"
+    },
+    "nativeCost": "客户端原价 (USD)",
+    "successHelp": "成功率为状态码 2xx 的请求数占全部请求数的比例。包含会话导入时按成功记录的请求，不能直接代表代理可用率。",
+    "noTimingSample": "没有符合条件的计时明细。归档、短回复或缺失时间的请求可能无法计算。",
+    "speedDenominator": "计入的输出 {{tokens}} token，用时 {{ms}} ms。",
+    "storage": {
+      "title": "本地存储与核对",
+      "help": "只核对 Lite 库。核对不会改写明细、汇总或其他应用的文件。",
+      "retention": "Lite 保留最近 {{days}} 个本地自然日的明细，较早的明细汇总到每天后从 Lite 库移除。原始日志不受影响。",
+      "inherited": "首次启用时已只读导入完整版历史，后续不再同步完整版数据库。",
+      "databasePath": "用量数据库",
+      "pricingPath": "定价文件",
+      "restoreDir": "重建恢复点目录",
+      "pending": "等待补价的请求 {{count}} 条，费用合计暂不含这些请求。",
+      "legacy": "旧版汇总中有 {{count}} 条请求无法逐条核验，保留原有总计。",
+      "unverifiedReplays": "疑似已归档，未重复计入 {{count}} 条",
+      "agyOverlap": "Antigravity 新旧记录可能重叠 {{count}} 条",
+      "fallbackPairs": "缺少会话 ID 的推断匹配 {{count}} 对，按代理计一次",
+      "examples": "最多列出 10 条本地标识供核对。",
+      "scanIssues": "最近一次扫描未完成的来源",
+      "scanIssue": "{{source}} · 暂缓 {{deferredFiles}} 个文件，{{errors}} 个错误",
+      "deferred": "文件仍在写入或暂时无法完整读取。可等客户端写入完成后重试。"
+    },
+    "archivedHoursUnavailable": "归档日没有小时明细，请选择整天。",
+    "summaryCostNotes": "估算 {{estimatedRequests}} 条（≈），待补价 {{unpricedRequests}} 条（*，未计入金额），旧版无法核验价格 {{legacyCostRequests}} 条。"
+  },
+  "tray": {
+    "show": "显示主窗口",
+    "toggle": "切换桌面悬浮条",
+    "sync": "立即同步用量",
+    "quit": "退出 CC Switch Lite"
   }
 }

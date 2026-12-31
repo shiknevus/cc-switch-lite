@@ -44,7 +44,7 @@
     "mini": "開啟迷你常駐，移開滑鼠後保留費用和 Token",
     "grip": "關閉迷你常駐，恢復邊緣指示條",
     "miniDisabled": "請先取消釘選並開啟貼邊自動隱藏，再切換迷你模式",
-    "syncStatus": "上次同步新增 {{imported}} 筆，{{errors}} 個錯誤",
+    "syncStatus": "最近掃描新增 {{imported}} 筆，暫緩 {{deferredFiles}} 個檔案，錯誤 {{errors}} 個",
     "allApps": "所有用戶端",
     "appDetails": "查看 {{app}} 用量明細",
     "details": "查看所有用戶端的輸入、輸出、快取命中率與成功率",
@@ -68,7 +68,8 @@
     "rangeTodayHint": "今天零時起的用量",
     "rangeSessionHint": "從現在開始統計用量",
     "rangeSessionActiveHint": "本次從 {{time}} 開始。點擊重新計數，滾輪切換保留起點。",
-    "nextPage": "下一頁"
+    "nextPage": "下一頁",
+    "hideFailed": "關閉失敗，懸浮條仍可使用。請重試。"
   },
   "header": {
     "windowClose": "關閉視窗",
@@ -266,7 +267,7 @@
       "configureTitle": "選擇自動同步定價的模型",
       "disabled": "已關閉",
       "enableConfirmAction": "開啟自動同步",
-      "enableConfirmMessage": "開啟後，CC Switch 會在啟動時定期從 models.dev 更新所選模型的價格（最多每 6 小時一次）。相同模型 ID 的軟體內建價格和手動設定價格都會被覆寫。",
+      "enableConfirmMessage": "開啟後，Lite 啟動時會下載 models.dev 公開目錄，成功後 6 小時內不再自動下載。手動價格和已刪除模型會保留。",
       "enableConfirmTitle": "開啟自動同步定價？",
       "enabled": "已開啟",
       "lastError": "上次自動同步失敗：{{error}}",
@@ -279,12 +280,16 @@
       "reloadLocalFile": "重新載入檔案",
       "selectFiltered": "全選篩選結果（{{count}}）",
       "selectedCount": "已選擇 {{count}} 個模型",
-      "selectionHint": "標準化模型 ID 相同的選項只會匯入一次。",
+      "selectionHint": "相同模型優先採用手選項，再依發布日期由新到舊、完整 ID 升序選擇。只列出輸入和輸出價格完整的模型。",
       "selectionSaved": "自動定價同步選擇已儲存",
       "syncFailed": "定價同步失敗：{{error}}",
       "syncNow": "立即同步",
-      "syncSuccess": "定價同步完成：檢查 {{imported}} 個模型，更新 {{changed}} 個",
-      "title": "自動同步 models.dev 定價"
+      "syncSuccess": "採用 {{imported}} 個，更新 {{changed}} 個。略過手動定價 {{protected}}、已刪除 {{deleted}}、同名衝突 {{conflicts}}、價格不全 {{incomplete}}、目錄找不到 {{unavailable}}。",
+      "title": "自動同步 models.dev 定價",
+      "manual": "已手動定價，同步會保留本機價格。",
+      "deleted": "已手動刪除，同步會略過。",
+      "activeSource": "目前定價來自 {{source}}",
+      "conflictPrice": "同名模型將採用 {{source}}，每百萬輸入 ${{input}}、輸出 ${{output}}。"
     },
     "modelsDevDefaultHint": "預設展示最新發布的 {{shown}} 個模型（共 {{total}} 個），輸入關鍵字可全量搜尋",
     "modelsDevHint": "無需手動填寫，可從 {{source}} 選擇模型定價",
@@ -324,7 +329,7 @@
     "pricing": {
       "cacheWrite": "快取寫入",
       "commonIncluded": "含常用模型",
-      "costHelp": "每筆請求按模型定價算成本：新增輸入、輸出、快取命中、快取寫入各乘對應單價，再相加。",
+      "costHelp": "優先保留用戶端記錄的原價。估算費用按輸入、輸出、快取讀寫和適用倍率計算。未定價的用量不計入金額，合計可能偏低。",
       "costHelpTitle": "成本怎麼算",
       "deleteAria": "刪除 {{name}} 的定價",
       "editAria": "編輯 {{name}} 的定價",
@@ -353,23 +358,23 @@
       "actionEllipsis": "重建 agy 用量",
       "completed": "重建完成：導入 {{imported}} 條，錯誤 {{errors}}，跳過 {{skipped}}",
       "confirmAction": "備份並重建",
-      "confirmMessage": "此操作會清除現有 Antigravity 會話明細與匯總，再從本地工作階段日誌與原生資料庫重新導入。\n\n已刪除日誌對應的歷史將遺失。",
+      "confirmMessage": "先在暫存資料庫中重建 Antigravity 工作階段用量。驗證通過後，Lite 會建立還原點，再取代該來源的明細、彙總與進度。其他來源和原始記錄保持不變。",
       "confirmTitle": "確認重建 Antigravity (agy) 用量",
       "description": "從本地工作階段日誌與原生資料庫重新構建 Antigravity (agy) 會話用量",
       "failed": "Antigravity (agy) 用量重建失敗：{{error}}",
       "title": "Antigravity (agy) 用量維護",
-      "warning": "重建前會自動備份資料庫。若本機會話記錄已全部刪除，對應歷史將無法重新匯入。"
+      "warning": "先驗證來源記錄，再建立還原點。發生錯誤、暫緩、覆蓋不足或同時修改時保留原有資料。"
     },
     "rebuildCodex": {
       "actionEllipsis": "重建 Codex 用量",
       "completed": "重建完成：匯入 {{imported}} 筆，錯誤 {{errors}}，疑似重複 {{suspected}}，暫緩檔案 {{deferred}}",
       "confirmAction": "備份並重建",
-      "confirmMessage": "此操作會清除現有 Codex 工作階段明細與彙總，再從本機 Codex 日誌重新匯入。\n\n已刪除日誌對應的歷史將遺失；缺少父 rollout 的 fork 會暫緩匯入。",
+      "confirmMessage": "先在暫存資料庫中重建 Codex 工作階段用量。驗證通過後，Lite 會建立還原點，再取代該來源的明細、彙總與進度。其他來源和原始記錄保持不變。",
       "confirmTitle": "確認重建 Codex 用量",
       "description": "從本機 rollout 日誌重新建構 Codex 工作階段用量",
       "failed": "Codex 用量重建失敗：{{error}}",
       "title": "Codex 用量維護",
-      "warning": "重建前會自動備份資料庫。若來源 JSONL 已刪除，對應歷史將無法重新匯入。"
+      "warning": "先驗證來源記錄，再建立還原點。發生錯誤、暫緩、覆蓋不足或同時修改時保留原有資料。"
     },
     "refreshInterval": "工作階段日誌掃描間隔",
     "refreshMenu": {
@@ -396,7 +401,8 @@
     "sessionSync": {
       "syncCompleted": "同步完成：新增 {{imported}} 筆，掃描 {{files}} 個檔案，錯誤 {{errors}}",
       "syncFailed": "工作階段用量同步失敗：{{error}}",
-      "syncNow": "立即同步"
+      "syncNow": "立即同步",
+      "incomplete": "掃描未完成。已新增 {{imported}} 筆，暫緩 {{deferred}} 個檔案，發生 {{errors}} 個錯誤，可立即重試。"
     },
     "sources": {
       "agyHelpTitle": "Antigravity (agy) 用量維護做什麼",
@@ -417,7 +423,7 @@
     "speedHelpTitle": "輸出速度",
     "speedSumHelp": "總輸出 token ÷ 總生成耗時（依總量加權，非逐筆平均）。",
     "speedSumHelpEstimated": "無路由資料時依日誌估算，僅計 ≥ 200 token；Claude Code、Codex 優先只算推得出首字的請求並扣除等待，其餘含等待（偏低）",
-    "speedSumHelpRouted": "僅計輸出 ≥ 100 token 的請求",
+    "speedSumHelpRouted": "僅計算有首字記錄的成功明細，輸出 ≥ 100 token、生成 ≥ 100 ms，排除超過 10,000 tok/s 的異常值。",
     "speedSumHelpTitle": "輸出速度",
     "speedValue": "{{value}} tok/s",
     "startTime": "開始時間",
@@ -464,6 +470,48 @@
       "autoLaunchHint": "開機自動啟動會將本程式登記至系統啟動項目中；勾選「靜默啟動」後開機時僅駐留系統匣、不彈出主視窗。手動按兩下圖示啟動時始終會顯示視窗。",
       "trayHint": "關閉主視窗後會留在系統匣繼續於背景同步用量；按一下左鍵喚回視窗，按一下右鍵開啟選單。"
     },
-    "withMultiplier": "含倍率"
+    "withMultiplier": "含倍率",
+    "staleData": "重新整理失敗，目前顯示 {{time}} 的資料。",
+    "queryFailed": "載入失敗，請重試。",
+    "partialArchive": "封存僅保留每日合計。所選時段沒有涵蓋整天，該日的封存量已從摘要和趨勢中排除。",
+    "cacheWrite1h": "其中 1 小時快取寫入",
+    "costSource": "計價依據",
+    "origin": {
+      "native": "用戶端記錄",
+      "estimated": "按模型價格估算",
+      "legacy": "歷史記錄，計價來源不詳",
+      "free": "已確認零費用",
+      "unknown": "計價資訊不足"
+    },
+    "nativeCost": "用戶端原價 (USD)",
+    "successHelp": "成功率為狀態碼 2xx 的請求數占所有請求數的比例。包含工作階段匯入時視為成功的請求，無法直接代表代理可用率。",
+    "noTimingSample": "沒有符合條件的計時明細。封存、短回覆或缺少時間的請求可能無法計算。",
+    "speedDenominator": "計入的輸出 {{tokens}} token，用時 {{ms}} ms。",
+    "storage": {
+      "title": "本機儲存與核對",
+      "help": "僅核對 Lite 資料庫。核對不會改寫明細、彙總或其他應用程式的檔案。",
+      "retention": "Lite 保留最近 {{days}} 個本地日曆日的明細，較早的明細按日彙總後從 Lite 資料庫移除。原始記錄不受影響。",
+      "inherited": "首次啟用時已唯讀匯入完整版歷史，之後不再同步完整版資料庫。",
+      "databasePath": "用量資料庫",
+      "pricingPath": "定價檔案",
+      "restoreDir": "重建還原點目錄",
+      "pending": "等待補價的請求 {{count}} 筆，費用總計暫不含這些請求。",
+      "legacy": "舊版彙總中有 {{count}} 筆請求無法逐筆核對，保留原有總計。",
+      "unverifiedReplays": "疑似已封存，未重複計入 {{count}} 筆",
+      "agyOverlap": "Antigravity 新舊記錄可能重疊 {{count}} 筆",
+      "fallbackPairs": "缺少工作階段 ID 的推定配對 {{count}} 組，按代理計一次",
+      "examples": "最多列出 10 筆本機識別碼供核對。",
+      "scanIssues": "上一次掃描未完成的來源",
+      "scanIssue": "{{source}} · 暫緩 {{deferredFiles}} 個檔案，{{errors}} 個錯誤",
+      "deferred": "檔案仍在寫入或暫時無法完整讀取。可等用戶端完成寫入後重試。"
+    },
+    "archivedHoursUnavailable": "封存日沒有每小時明細，請選擇整天。",
+    "summaryCostNotes": "估算 {{estimatedRequests}} 筆（≈），待補價 {{unpricedRequests}} 筆（*，未計入金額），舊版無法核對價格 {{legacyCostRequests}} 筆。"
+  },
+  "tray": {
+    "show": "顯示主視窗",
+    "toggle": "切換桌面懸浮列",
+    "sync": "立即同步用量",
+    "quit": "結束 CC Switch Lite"
   }
 }

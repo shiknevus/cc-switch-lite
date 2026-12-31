@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { QueryNotice } from "./QueryNotice";
 import { useTranslation } from "react-i18next";
 import { ChevronDown } from "lucide-react";
 import { useUsageSummaryByApp } from "@/lib/query/usage";
@@ -18,7 +19,7 @@ import {
   type UsageRangeSelection,
 } from "@/types/usage";
 import { useMoneyFormat } from "@/hooks/useMoneyFormat";
-import { pickSummary } from "./usageSummary";
+import { pickSummary, summaryCostText } from "./usageSummary";
 import type { UsageMetric } from "./rememberedChoice";
 
 interface UsageHeroProps {
@@ -167,7 +168,7 @@ export function UsageHero({
   const [moreOpen, setMoreOpen] = useState(false);
   const moreId = useId();
 
-  const { data, isLoading } = useUsageSummaryByApp(
+  const summaryQuery = useUsageSummaryByApp(
     range,
     { providerName, model },
     {
@@ -178,6 +179,8 @@ export function UsageHero({
   // No client-side filtering: totals must match the Trend/Logs/Stats below,
   // which all go through the backend's full set of app_types. The
   // KNOWN_APP_TYPES list only governs which filter chips appear.
+  const { data, isLoading } = summaryQuery;
+  if (summaryQuery.error && !data) return <QueryNotice query={summaryQuery} />;
   const allApps = data ?? [];
   const summary = pickSummary(allApps, appType);
 
@@ -192,6 +195,7 @@ export function UsageHero({
   const realTotal = summary?.realTotalTokens ?? 0;
   const hitRate = summary?.cacheHitRate ?? 0;
   const totalCost = parseFiniteNumber(summary?.totalCost);
+  const costNotes = summary ? t("usage.summaryCostNotes", { ...summary }) : "";
   const requests = summary?.totalRequests ?? 0;
 
   // 加载中写「…」；这段时间一条请求都没有时，各项都写「—」（和表格的空值一致），
@@ -216,12 +220,20 @@ export function UsageHero({
       aria-label={t("usage.metrics.label")}
       className="relative z-10 border-b border-border"
     >
+      <QueryNotice query={summaryQuery} />
       <div className={cn("grid", columns)}>
         <MetricCell
           label={t("usage.totalCost")}
-          value={placeholder ?? (totalCost == null ? "—" : money(totalCost, 2))}
+          help={{
+            title: t("usage.pricing.costHelpTitle"),
+            body: [t("usage.pricing.costHelp"), costNotes].filter(Boolean).join(" "),
+          }}
+          value={placeholder ?? (totalCost == null ? "—" :
+            summaryCostText(summary, money(totalCost, 2), t("usage.unpriced")))}
           title={
-            totalCost == null ? undefined : exact(moneyTitle(totalCost, 6))
+            totalCost == null ? undefined : exact([
+              summaryCostText(summary, moneyTitle(totalCost, 6), t("usage.unpriced")), costNotes,
+            ].join("\n"))
           }
           selected={metric === "cost"}
           onSelect={() => onMetricChange("cost")}

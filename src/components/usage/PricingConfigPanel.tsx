@@ -4,7 +4,7 @@ import { Globe, Pencil, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { HoverTip } from "@/components/ui/hover-tip";
 import { HelpTip } from "@/components/ui/help-tip";
-import { Notice } from "@/components/ui/notice";
+import { QueryNotice } from "./QueryNotice";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useModelPricing, useDeleteModelPricing } from "@/lib/query/usage";
 import { TablePagination, useClientPagination } from "./TablePagination";
@@ -13,9 +13,7 @@ import { cn } from "@/lib/utils";
 import { PricingEditModal } from "./PricingEditModal";
 import { ModelsDevAutoSyncPanel } from "./ModelsDevAutoSyncPanel";
 import { ModelsDevPickerDialog } from "./ModelsDevPickerDialog";
-import {
-  parseFiniteNumber,
-} from "./format";
+import { parseFiniteNumber } from "./format";
 import { usageTable } from "./usageTable";
 
 /** 「$4.00」「$0.075」「$0.00002」：至少两位小数，多余的 0 去掉，最多 6 位。 */
@@ -29,7 +27,8 @@ export function formatUnitPrice(value: string): string {
 
 export function PricingConfigPanel() {
   const { t } = useTranslation();
-  const { data: pricing, isLoading, error } = useModelPricing();
+  const pricingQuery = useModelPricing();
+  const { data: pricing, isLoading, error } = pricingQuery;
   const deleteMutation = useDeleteModelPricing();
   const [editingModel, setEditingModel] = useState<ModelPricing | null>(null);
   const [isAddingNew, setIsAddingNew] = useState(false);
@@ -75,7 +74,7 @@ export function PricingConfigPanel() {
           onClick={() => setPickerOpen(true)}
         >
           <Globe className="h-3.5 w-3.5" />
-          {t("usage.importFromModelsDev")}
+          {t("usage.importFromModelsDev", { source: "models.dev" })}
         </Button>
         <Button
           type="button"
@@ -88,14 +87,10 @@ export function PricingConfigPanel() {
         </Button>
       </div>
 
+      <QueryNotice query={pricingQuery} />
       {isLoading ? (
         <div className={usageTable.skeleton} />
-      ) : error ? (
-        <Notice
-          tone="danger"
-          title={`${t("usage.loadPricingError")}: ${String(error)}`}
-        />
-      ) : (
+      ) : error && !pricing ? null : (
         <div className={usageTable.scroller}>
           <table
             className={cn(usageTable.table, "min-w-[620px]")}

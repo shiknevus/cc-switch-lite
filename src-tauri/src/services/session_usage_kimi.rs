@@ -292,12 +292,14 @@ fn sync_file(
             continue;
         }
         let amounts = costs(&tx, model, &usage, Decimal::ONE);
-        tx.execute("INSERT OR IGNORE INTO proxy_request_logs (
+        tx.prepare_cached(
+"INSERT OR IGNORE INTO proxy_request_logs (
             request_id, provider_id, app_type, model, request_model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, session_id, provider_type, is_streaming, cost_multiplier, created_at, data_source, input_token_semantics, reasoning_effort
-        ) VALUES (?1, '_kimi_session', 'kimi', ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?15, ?16, 200, ?12, 'kimi_session', 1, '1', ?13, 'kimi_session', ?14, ?17)",
-            rusqlite::params![request, model, usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.cache_creation_tokens,
+        ) VALUES (?1, '_kimi_session', 'kimi', ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?15, ?16, 200, ?12, 'kimi_session', 1, '1', ?13, 'kimi_session', ?14, ?17)"
+)?.execute(
+rusqlite::params![request, model, usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.cache_creation_tokens,
                 amounts[0], amounts[1], amounts[2], amounts[3], amounts[4], session, started.map_or(created, |start| completed_ms(start, latency, created))/1000, INPUT_TOKEN_SEMANTICS_FRESH, latency, first_token, effort])?;
         Database::apply_session_peak_pricing(&tx, &request, model, requests.provider(&meta), None)?;
         result.imported += 1;
@@ -383,21 +385,21 @@ fn refresh_existing(
             usage,
             multiplier.parse().unwrap_or(Decimal::ONE),
         );
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE proxy_request_logs SET model = ?2, request_model = ?2,
              input_cost_usd = ?3, output_cost_usd = ?4, cache_read_cost_usd = ?5,
              cache_creation_cost_usd = ?6, total_cost_usd = ?7
              WHERE request_id = ?1 AND app_type = 'kimi' AND data_source = 'kimi_session'",
-            rusqlite::params![
-                request, model, amounts[0], amounts[1], amounts[2], amounts[3], amounts[4]
-            ],
-        )?;
+        )?
+        .execute(rusqlite::params![
+            request, model, amounts[0], amounts[1], amounts[2], amounts[3], amounts[4]
+        ])?;
     }
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE proxy_request_logs SET latency_ms = ?2, first_token_ms = ?3, created_at = ?4
          WHERE request_id = ?1 AND app_type = 'kimi' AND data_source = 'kimi_session'",
-        rusqlite::params![request, latency, first_token, created],
-    )?;
+    )?
+    .execute(rusqlite::params![request, latency, first_token, created])?;
     Ok(true)
 }
 

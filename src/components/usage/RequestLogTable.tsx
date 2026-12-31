@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { QueryNotice } from "./QueryNotice";
 import { useRequestLogs } from "@/lib/query/usage";
 import { TablePagination } from "./TablePagination";
 import { HelpTip } from "@/components/ui/help-tip";
@@ -215,11 +216,7 @@ export function RequestLogTable({
     statusCode,
   };
 
-  const {
-    data: result,
-    isLoading,
-    isPlaceholderData,
-  } = useRequestLogs({
+  const logsQuery = useRequestLogs({
     filters: effectiveFilters,
     range,
     page,
@@ -228,6 +225,7 @@ export function RequestLogTable({
       refetchInterval: refreshIntervalMs > 0 ? refreshIntervalMs : false,
     },
   });
+  const { data: result, isLoading, isPlaceholderData } = logsQuery;
 
   // 固定列：左边有没有内容滚进固定列底下、第一列多宽（第二个贴左的列要让出这段）
   const [scrollRef, scrolled] = useScrolledFromStart<HTMLDivElement>();
@@ -343,6 +341,7 @@ export function RequestLogTable({
   // 「今天」按本地时区判断；每次渲染（含自动刷新）取一次当前时间
   const now = new Date();
 
+  if (logsQuery.error && !result) return <QueryNotice query={logsQuery} />;
   if (isLoading) {
     return <div className={usageTable.skeleton} />;
   }
@@ -442,6 +441,7 @@ export function RequestLogTable({
     const costUsd = unpriced ? undefined : usdHint(log.totalCostUsd);
     // 费用为什么和标价不一样：悬停时逐行列出
     const costNotes = [
+      t(`usage.origin.${log.costOrigin}`),
       tiers.speed &&
         `${t(`usage.${tiers.speed.kind}Mode`)} ×${tiers.speed.rate}`,
       tiers.longContext &&
@@ -646,6 +646,7 @@ export function RequestLogTable({
               className="inline-flex items-center gap-1"
               title={costNotes.length > 0 ? undefined : costUsd}
             >
+              {!unpriced && log.costOrigin === "estimated" && "≈"}
               {unpriced ? t("usage.unpriced") : money(log.totalCostUsd, 4)}
               {tiers.longContext && <PricingMark kind="longContext" />}
               {tiers.period && <PricingMark kind={tiers.period} />}
@@ -782,6 +783,7 @@ export function RequestLogTable({
 
   return (
     <div className="flex flex-col">
+      <QueryNotice query={logsQuery} />
       <div ref={scrollRef} className={usageTable.scroller}>
         {/* 表格按内容取宽（w-max），至少铺满面板；比面板宽时在外层横向滚动，每列都完整显示 */}
         <table

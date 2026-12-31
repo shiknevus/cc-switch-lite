@@ -72,13 +72,44 @@ pub fn notify_log_recorded() {
 }
 
 /// 每轮扫描都通知。只广播计数，错误文本中可能包含本地文件路径。
-pub fn notify_sync_finished(imported: u32, errors: usize) {
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCounts {
+    imported: u32,
+    files_scanned: u32,
+    deferred_files: u32,
+    errors: usize,
+    last_completed_at: Option<i64>,
+}
+
+static LAST_SCAN: std::sync::Mutex<Option<SyncCounts>> = std::sync::Mutex::new(None);
+
+pub fn last_scan() -> Option<SyncCounts> {
+    *LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn notify_sync_finished(result: &crate::services::SessionSyncResult) {
+    let payload = SyncCounts {
+        imported: result.imported,
+        files_scanned: result.files_scanned,
+        deferred_files: result.deferred_files,
+        errors: result.errors.len(),
+        last_completed_at: crate::services::session_usage::last_sync_completed_at(),
+    };
+    *LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(payload);
     let Some(handle) = APP_HANDLE.get() else {
         return;
     };
-    let payload = serde_json::json!({ "imported": imported, "errors": errors });
     if let Err(error) = handle.emit(EVENT_USAGE_SYNC_FINISHED, payload) {
         log::warn!("emit {EVENT_USAGE_SYNC_FINISHED} 失败: {error}");
+    }
+}
+
+pub fn notify_pricing_changed(prices_changed: bool) {
+    if let Some(handle) = APP_HANDLE.get() {
+        if let Err(e) = handle.emit("model-pricing-changed", prices_changed) {
+            log::warn!("emit model-pricing-changed failed: {e}");
+        }
     }
 }
 

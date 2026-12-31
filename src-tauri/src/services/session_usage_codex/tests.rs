@@ -1824,6 +1824,8 @@ fn test_parse_codex_file_recognizes_branch_thread_paginated_continuation() -> Re
         thread_id_from_filename(&file),
         Some(&index),
         &HashMap::new(),
+        false,
+        None,
     )?;
 
     assert!(
@@ -3098,7 +3100,7 @@ fn test_parse_cumulative_tokens_alt_field_names() {
 
 #[test]
 fn test_collect_codex_session_files_nonexistent() {
-    let files = collect_codex_session_files(Path::new("/nonexistent/path"));
+    let files = collect_codex_session_files(Path::new("/nonexistent/path")).unwrap();
     assert!(files.is_empty());
 }
 
@@ -4845,7 +4847,7 @@ fn test_compressed_rollout_filename_parsing() {
 }
 
 #[test]
-fn test_insert_codex_session_skips_matching_proxy_log() -> Result<(), AppError> {
+fn single_codex_proxy_can_only_consume_one_session_event() -> Result<(), AppError> {
     let db = Database::memory()?;
     {
         let conn = lock_conn!(db.conn);
@@ -4874,8 +4876,8 @@ fn test_insert_codex_session_skips_matching_proxy_log() -> Result<(), AppError> 
         )?;
     }
 
-    // Older rollouts carry no cache-write count; newer ones report the same
-    // count the proxy logged. Either way the session row is the proxied request.
+    // A legacy cache-less record can match the proxy, consuming that match.
+    // A separate event with the exact count must still be billed.
     for (request_id, cache_write_input) in
         [("codex-session-dup", 0), ("codex-session-dup-write", 7)]
     {
@@ -4895,14 +4897,18 @@ fn test_insert_codex_session_skips_matching_proxy_log() -> Result<(), AppError> 
             Some("1970-01-01T00:16:45Z"),
             &mut suspected_duplicates,
         )?;
-        assert!(!inserted, "cache_write_input={cache_write_input}");
+        assert_eq!(
+            inserted,
+            cache_write_input == 7,
+            "a second event cannot claim the same proxy"
+        );
     }
 
     let conn = lock_conn!(db.conn);
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| {
         row.get(0)
     })?;
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
 
     Ok(())
 }
@@ -5678,4 +5684,232 @@ fn test_prune_codex_replay_caches_drops_deleted_and_oversized_entries() {
     }
 
     clear_codex_replay_caches();
+}
+
+#[test]
+fn failed_codex_write_never_advances_cursor_or_loses_a_record() -> Result<(), AppError> {
+    let tmp = tempdir().unwrap();
+    let path = rollout_path(tmp.path(), PARENT_ID);
+    write_jsonl(
+        &path,
+        &[
+            session_meta(PARENT_ID),
+            turn_context(),
+            token_count(10, 1, 1),
+            token_count(30, 2, 3),
+            token_count(60, 3, 6),
+        ],
+    );
+    for n in 1..=3 {
+        let db = Database::memory()?;
+        lock_conn!(db.conn).execute_batch(&format!("CREATE TRIGGER fail BEFORE INSERT ON proxy_request_logs WHEN NEW.output_tokens={n} BEGIN SELECT RAISE(ABORT,'fail'); END;"))?;
+        assert!(sync_test_file(&db, &path, &[&path]).is_err());
+        assert!(crate::services::session_usage::load_sync_cursors(&db)?.is_empty());
+        lock_conn!(db.conn).execute_batch("DROP TRIGGER fail")?;
+        assert_eq!(sync_test_file(&db, &path, &[&path])?.imported, 3);
+        assert_unchanged_codex_file_is_skipped(&db, &path)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_rebuild_rejects_incomplete_and_corrupt_logs_and_keeps_other_files_readable(
+) -> Result<(), AppError> {
+    use std::io::Write;
+    let dir = tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let valid = rollout_path(&sessions, PARENT_ID);
+    let other = rollout_path(&sessions, CHILD_A_ID);
+    write_jsonl(
+        &valid,
+        &[
+            session_meta(PARENT_ID),
+            turn_context(),
+            token_count(100, 20, 40),
+        ],
+    );
+    for bad in [b"{\"type\":1".as_slice(), b"not json\n", b"\xff\n"] {
+        let db = Database::memory()?;
+        write_jsonl(
+            &other,
+            &[
+                session_meta(CHILD_A_ID),
+                turn_context(),
+                token_count(300, 60, 20),
+            ],
+        );
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&other)
+            .unwrap()
+            .write_all(bad)
+            .unwrap();
+        let report = sync_codex_dir(&db, &Default::default(), dir.path(), true)?;
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(report.imported, 1);
+        assert_eq!(codex_usage_rows(&db)?.len(), 1);
+        assert!(report.errors[0].contains("第 4 行"));
+    }
+    Ok(())
+}
+
+#[test]
+fn verified_plain_append_reuses_counters_but_replays_when_prefix_changed() -> Result<(), AppError> {
+    let db = Database::memory()?;
+    let dir = tempdir().unwrap();
+    let file = rollout_path(dir.path(), PARENT_ID);
+    let mut records = vec![
+        session_meta(PARENT_ID),
+        turn_context(),
+        token_count(100, 30, 12),
+    ];
+    write_jsonl(&file, &records);
+    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 1);
+    let cursors = crate::services::session_usage::load_sync_cursors(&db)?;
+    let cursor = cursors.get(file.to_string_lossy().as_ref()).unwrap();
+    let append = token_count(200, 70, 30);
+    append_jsonl(&file, append.clone());
+    let resume = || CodexResume::load(cursor, &file, fs::metadata(&file).unwrap().len(), 3);
+    assert!(resume().is_some());
+    let parse = || {
+        parse_codex_file_with_index(
+            &file,
+            Some(PARENT_ID.to_owned()),
+            None,
+            &HashMap::new(),
+            false,
+            resume(),
+        )
+    };
+    let parsed = parse()?;
+    assert_eq!(parsed.token_events.len(), 1);
+    assert_eq!(parsed.token_events[0].event_index, Some(2));
+    assert_eq!(parsed.token_events[0].delta.input, 100);
+    assert_eq!(parsed.token_events[0].delta.output, 18);
+    assert_eq!(parsed.token_events[0].delta.cached_input, 40);
+    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 1);
+    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 0);
+    records[2] = token_count(120, 30, 12);
+    records.push(append);
+    write_jsonl(&file, &records);
+    let replayed = parse()?;
+    assert_eq!(replayed.token_events.len(), 2);
+    assert_eq!(replayed.token_events[1].delta.input, 80);
+    Ok(())
+}
+
+#[test]
+fn oversized_record_is_bounded_and_does_not_advance_file_cursor() -> Result<(), AppError> {
+    use std::io::{Read, Write};
+    let db = Database::memory()?;
+    let dir = tempdir().unwrap();
+    let file = rollout_path(dir.path(), PARENT_ID);
+    write_jsonl(
+        &file,
+        &[
+            session_meta(PARENT_ID),
+            turn_context(),
+            token_count(100, 0, 12),
+        ],
+    );
+    let mut writer = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    std::io::copy(
+        &mut std::io::repeat(b' ').take(16 * 1024 * 1024 + 1),
+        &mut writer,
+    )
+    .unwrap();
+    writer.write_all(b"\n").unwrap();
+    drop(writer);
+    let error = sync_test_file(&db, &file, &[&file])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("16 MiB"));
+    assert_eq!(get_sync_state(&db, &file.to_string_lossy())?.1, 0);
+    write_jsonl(
+        &file,
+        &[
+            session_meta(PARENT_ID),
+            turn_context(),
+            token_count(100, 0, 12),
+        ],
+    );
+    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 1);
+    Ok(())
+}
+
+#[test]
+fn multi_directory_cold_idle_append_and_retry() -> Result<(), AppError> {
+    use std::io::Write;
+    let db = Database::memory()?;
+    let root = tempdir().unwrap();
+    let rows = std::env::var("CC_LITE_PROFILE_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(48)
+        .clamp(24, 100_000);
+    let scan = |kind: &str| -> Result<SessionSyncResult, AppError> {
+        let t = std::time::Instant::now();
+        let cursors = crate::services::session_usage::load_sync_cursors(&db)?;
+        let result = sync_codex_dir(&db, &cursors, root.path(), false)?;
+        println!(
+            "{kind}: {:?} files={} imported={} deferred={}",
+            t.elapsed(),
+            result.files_scanned,
+            result.imported,
+            result.deferred_files
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        Ok(result)
+    };
+    assert_eq!(scan("empty")?.files_scanned, 0);
+    const FILES: usize = 24;
+    let mut last = PathBuf::new();
+    let mut last_n = 0;
+    let record = |n: usize, seq: usize| {
+        let stamp = chrono::DateTime::from_timestamp(1783652402 + seq as i64 * 31, 0)
+            .unwrap()
+            .to_rfc3339();
+        token_count_at(n as u64 * 100, n as u64 * 20, n as u64 * 11, &stamp)
+    };
+    let mut seq = 0;
+    for i in 0..FILES {
+        let dir = root.path().join(format!("sessions/2026/07/{:02}", i + 1));
+        fs::create_dir_all(&dir).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let path = rollout_path(&dir, &id);
+        let mut w = std::io::BufWriter::new(fs::File::create(&path).unwrap());
+        writeln!(w, "{}", session_meta(&id)).unwrap();
+        writeln!(w, "{}", turn_context()).unwrap();
+        last_n = rows / FILES + usize::from(i < rows % FILES);
+        for n in 1..=last_n {
+            writeln!(w, "{}", record(n, seq)).unwrap();
+            seq += 1;
+        }
+        w.flush().unwrap();
+        last = path;
+    }
+    assert_eq!(scan("cold")?.imported, rows as u32);
+    assert_eq!(scan("idle")?.imported, 0);
+    append_jsonl(&last, record(last_n + 1, seq));
+    assert_eq!(scan("one append")?.imported, 1);
+    let final_row = record(last_n + 2, seq + 1).to_string();
+    let write = |piece: &str| {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&last)
+            .unwrap()
+            .write_all(piece.as_bytes())
+            .unwrap()
+    };
+    write(&final_row[..25]);
+    let partial = scan("interrupted")?;
+    assert_eq!((partial.imported, partial.deferred_files), (0, 1));
+    write(&format!("{}\n", &final_row[25..]));
+    assert_eq!(scan("retry")?.imported, 1);
+    assert_eq!(scan("verified")?.imported, 0);
+    let summary = db.get_usage_summary(None, None, None, None, None)?;
+    assert_eq!(summary.total_requests, rows as u64 + 2);
+    assert_eq!(summary.total_output_tokens, (rows as u64 + 2) * 11);
+    Ok(())
 }

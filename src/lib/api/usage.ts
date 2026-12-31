@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  UsageSummary,
+  UsageFilterOptions,
+  UsageStorageInfo,
   UsageSummaryByApp,
   DailyStats,
   ProviderStats,
@@ -10,26 +11,13 @@ import type {
   ModelPricing,
   ModelsDevSyncConfig,
   ModelsDevSyncState,
+  ModelsDevSyncResult,
   PaginatedLogs,
   SessionSyncResult,
+  SyncCounts,
 } from "@/types/usage";
 export const usageApi = {
-  // Proxy usage statistics methods
-  getUsageSummary: async (
-    startDate?: number,
-    endDate?: number,
-    appType?: string,
-    providerName?: string,
-    model?: string,
-  ): Promise<UsageSummary> => {
-    return invoke("get_usage_summary", {
-      startDate,
-      endDate,
-      appType,
-      providerName,
-      model,
-    });
-  },
+  getUsageStorageInfo: (): Promise<UsageStorageInfo> => invoke("get_usage_storage_info"),
 
   getUsageSummaryByApp: async (
     startDate?: number,
@@ -75,6 +63,14 @@ export const usageApi = {
       model,
     });
   },
+
+  getUsageFilterOptions: (
+    startDate: number,
+    endDate: number,
+    appType?: string,
+    providerName?: string,
+  ): Promise<UsageFilterOptions> =>
+    invoke("get_usage_filter_options", { startDate, endDate, appType, providerName }),
 
   getProviderStats: async (
     startDate?: number,
@@ -150,9 +146,10 @@ export const usageApi = {
     });
   },
 
-  updateModelPricingBatch: async (entries: ModelPricing[]): Promise<number> => {
-    return invoke("update_model_pricing_batch", { entries });
-  },
+  syncModelsDevPricing: (): Promise<ModelsDevSyncResult> =>
+    invoke("sync_models_dev_pricing"),
+
+  reloadLocalPricing: (): Promise<void> => invoke("reload_local_pricing"),
 
   getModelsDevSyncConfig: async (): Promise<ModelsDevSyncState> => {
     return invoke("get_models_dev_sync_config");
@@ -160,16 +157,7 @@ export const usageApi = {
 
   saveModelsDevSyncConfig: async (
     config: ModelsDevSyncConfig,
-  ): Promise<void> => {
-    return invoke("save_models_dev_sync_config", { config });
-  },
-
-  recordModelsDevSyncResult: async (
-    syncedAt: number | null,
-    error: string | null,
-  ): Promise<void> => {
-    return invoke("record_models_dev_sync_result", { syncedAt, error });
-  },
+  ): Promise<ModelsDevSyncState> => invoke("save_models_dev_sync_config", { config }),
 
   deleteModelPricing: async (modelId: string): Promise<void> => {
     return invoke("delete_model_pricing", { modelId });
@@ -181,7 +169,7 @@ export const usageApi = {
   },
 
   /** 会话日志扫描（后台定时或手动同步）最近一次完成的时间（毫秒）；本次启动后还没扫过时为 null */
-  getSessionUsageLastSync: async (): Promise<number | null> => {
+  getSessionUsageLastSync: async (): Promise<SyncCounts | null> => {
     return invoke("get_session_usage_last_sync");
   },
 

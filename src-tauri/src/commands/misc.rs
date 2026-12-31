@@ -23,17 +23,11 @@ fn is_within(path: &Path, root: &Path) -> bool {
     }
 }
 
-#[tauri::command]
-pub fn is_silent_startup() -> bool {
-    crate::is_silent_startup()
-}
-
-#[tauri::command]
-pub async fn open_dir(path: String) -> Result<(), AppError> {
+async fn open_dir(path: String) -> Result<(), AppError> {
     tauri::async_runtime::spawn_blocking(move || {
         let p = std::path::Path::new(&path);
-        if !p.exists() {
-            return Err(AppError::Message(format!("Path does not exist: {path}")));
+        if !p.is_dir() {
+            return Err(AppError::Message(format!("Not a directory: {path}")));
         }
         let canonical = p.canonicalize().map_err(|error| AppError::io(p, error))?;
         let home = crate::config::get_home_dir();

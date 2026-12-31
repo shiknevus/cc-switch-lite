@@ -282,20 +282,45 @@ fn sync_file(
     if chunk.text.is_empty() && !replay_prefix {
         return Ok(SessionSyncResult {
             files_scanned: 1,
+            deferred_files: u32::from(size > start),
             ..Default::default()
         });
     }
     let mut context = LogContext::default();
-    let mut already_synced = Vec::new();
+    let mut effort_updated = 0;
     if replay_prefix {
-        let prefix = read_chunk(path, 0, Some(start))?;
-        already_synced = collect_requests(&prefix.text, session_id, &mut context);
+        let mut offset = 0;
+        while offset < start {
+            let prefix = read_chunk(path, offset, Some(start))?;
+            let end = prefix.boundaries.last().map_or(offset, |(_, end)| *end);
+            if end <= offset {
+                return Err(AppError::Config(format!(
+                    "DSH 旧游标未落在完整帧边界 ({offset}..{start})"
+                )));
+            }
+            let requests = collect_requests(&prefix.text, session_id, &mut context, offset)?;
+            // Legacy receipts are idempotent. Flush each bounded chunk before
+            // reading another. Never move the cursor until the final commit.
+            for batch in requests.chunks(256) {
+                let mut conn = lock_conn!(db.conn);
+                let tx = conn.transaction()?;
+                for request in batch {
+                    if legacy_end.is_some() {
+                        tx.prepare_cached("INSERT OR IGNORE INTO session_usage_dedup (data_source,request_id,semantic_id,has_entry_id)
+                             VALUES (?1,?2,?2,1)")?.execute(rusqlite::params![DSH_DATA_SOURCE, request.request_id])?;
+                    }
+                    effort_updated += fill_reasoning_effort(&tx, request)?;
+                }
+                tx.commit()?;
+            }
+            offset = end;
+        }
     } else if start > 0 {
         if let Some(state) = cursor.and_then(|cursor| cursor.parser_state.as_deref()) {
             context = LogContext::decode(state)?;
         }
     }
-    let pending = collect_requests(&chunk.text, session_id, &mut context);
+    let pending = collect_requests(&chunk.text, session_id, &mut context, start)?;
     let parser_state = context.encode()?;
     // 游标推进到这批增量最后一个完整帧的末尾：下一轮只读新追加的部分。测试与真实日志里
     // 一次 append 就是一帧，所以窗口边界永远落在帧边界上。
@@ -307,18 +332,11 @@ fn sync_file(
 
     let mut result = SessionSyncResult {
         files_scanned: 1,
+        deferred_files: u32::from(next_offset < size),
         ..Default::default()
     };
-    let mut effort_updated = 0;
     let mut conn = lock_conn!(db.conn);
     let tx = conn.transaction()?;
-    for request in &already_synced {
-        if legacy_end.is_some() {
-            tx.execute("INSERT OR IGNORE INTO session_usage_dedup (data_source,request_id,semantic_id,has_entry_id)
-                VALUES (?1,?2,?2,1)", rusqlite::params![DSH_DATA_SOURCE, request.request_id])?;
-        }
-        effort_updated += fill_reasoning_effort(&tx, request)?;
-    }
     for request in pending {
         // 先记长期收据：日志被重写、分叉或明细行被汇总剪掉之后，都不会重导。
         if tx.execute(
@@ -342,14 +360,15 @@ fn sync_file(
             find_model_pricing(&tx, priced_as).as_ref(),
             Decimal::ONE,
         );
-        tx.execute(
+        tx.prepare_cached(
             "INSERT OR IGNORE INTO proxy_request_logs (
                 request_id, provider_id, app_type, model, request_model, pricing_model,
                 input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                 input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
                 latency_ms, first_token_ms, status_code, session_id, provider_type, is_streaming,
                 cost_multiplier, created_at, data_source, input_token_semantics, reasoning_effort
-            ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 200, ?17, ?18, 1, '1', ?19, ?20, ?21, ?22)",
+            ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 200, ?17, ?18, 1, '1', ?19, ?20, ?21, ?22)"
+            )?.execute(
             rusqlite::params![
                 request.request_id,
                 if request.via_account {
@@ -445,7 +464,11 @@ fn update_dsh_sync_state(
     Ok(())
 }
 
-/// 从 `start` 读到 `end`（`None` 是文件末尾），只留下完整的帧或完整的行。
+// Commit at most one bounded group of complete records per pass. A truncated
+// frame/line is retried from the same offset even when mtime did not change.
+const MAX_INPUT: u64 = 16 * 1024 * 1024;
+const MAX_DECODED: usize = 32 * 1024 * 1024;
+
 fn read_chunk(path: &Path, start: i64, end: Option<i64>) -> Result<SessionChunk, AppError> {
     let mut file = fs::File::open(path).map_err(|error| AppError::io(path, error))?;
     if start > 0 {
@@ -453,14 +476,25 @@ fn read_chunk(path: &Path, start: i64, end: Option<i64>) -> Result<SessionChunk,
             .map_err(|error| AppError::io(path, error))?;
     }
     let mut tail = Vec::new();
-    file.take(end.map_or(u64::MAX, |end| (end - start) as u64))
-        .read_to_end(&mut tail)
-        .map_err(|error| AppError::io(path, error))?;
-    if path.extension().and_then(OsStr::to_str) == Some("zstd") {
-        decode_zstd_frames(&tail, start, path)
+    file.take(end.map_or(MAX_INPUT + 1, |end| {
+        ((end - start) as u64).min(MAX_INPUT + 1)
+    }))
+    .read_to_end(&mut tail)
+    .map_err(|error| AppError::io(path, error))?;
+    let chunk = if path.extension().and_then(OsStr::to_str) == Some("zstd") {
+        decode_zstd_frames(&tail, start, path)?
     } else {
-        Ok(complete_lines(&tail, start))
+        complete_lines(&tail, start)
+    };
+    if chunk.boundary_ok
+        && tail.len() as u64 > MAX_INPUT
+        && chunk.boundaries.last().is_none_or(|(_, end)| *end <= start)
+    {
+        return Err(AppError::Config(format!(
+            "DSH 单帧或行超过 16 MiB，偏移 {start}"
+        )));
     }
+    Ok(chunk)
 }
 
 /// 逐帧解压拼接的 zstd 流：只在解出完整帧时前移，末尾写了一半的帧留给下一轮。
@@ -471,14 +505,29 @@ fn decode_zstd_frames(tail: &[u8], start: i64, path: &Path) -> Result<SessionChu
     let mut text = Vec::new();
     let mut boundaries = Vec::with_capacity(frames.len());
     for (frame_start, frame_end) in frames {
-        let decoded = zstd::stream::decode_all(&tail[frame_start..frame_end]).map_err(|error| {
+        let before = text.len();
+        let remaining = MAX_DECODED - before;
+        let mut decode = || -> std::io::Result<usize> {
+            let mut decoder = zstd::stream::read::Decoder::new(&tail[frame_start..frame_end])?;
+            decoder.window_log_max(25)?;
+            decoder.take(remaining as u64 + 1).read_to_end(&mut text)
+        };
+        let n = decode().map_err(|error| {
             AppError::Message(format!(
                 "解压 DSH 会话日志帧失败（{} 第 {} 字节处）: {error}",
                 path.display(),
                 start + frame_start as i64
             ))
         })?;
-        text.extend_from_slice(&decoded);
+        if n > remaining {
+            if boundaries.is_empty() {
+                return Err(AppError::Config(format!(
+                    "DSH 单帧解压后超过 32 MiB，偏移 {start}"
+                )));
+            }
+            text.truncate(before);
+            break;
+        }
         boundaries.push((text.len(), start + frame_end as i64));
     }
     Ok(SessionChunk {
@@ -598,15 +647,19 @@ fn collect_requests(
     text: &[u8],
     session_id: &str,
     context: &mut LogContext,
-) -> Vec<PendingRequest> {
+    chunk_offset: i64,
+) -> Result<Vec<PendingRequest>, AppError> {
     let mut requests = Vec::new();
-    for line in text.split(|byte| *byte == b'\n') {
+    for (index, line) in text.split(|byte| *byte == b'\n').enumerate() {
         if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
-        let Ok(value) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
+        let value = serde_json::from_slice::<Value>(line).map_err(|e| {
+            AppError::Config(format!(
+                "DSH 偏移 {chunk_offset} 的第 {} 行无效: {e}",
+                index + 1
+            ))
+        })?;
         match value.get("type").and_then(Value::as_str) {
             Some("step/start") => {
                 let data = &value["data"];
@@ -642,7 +695,7 @@ fn collect_requests(
             _ => {}
         }
     }
-    requests
+    Ok(requests)
 }
 
 fn parse_assistant_message(

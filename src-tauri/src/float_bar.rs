@@ -15,7 +15,6 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_NCLBUTTONDBLCLK};
 
-use crate::settings;
 use crate::store::AppState;
 
 pub const FLOAT_BAR_LABEL: &str = "float_bar";
@@ -174,12 +173,18 @@ pub fn align_float_bar_to_screen(
     let _ = window.set_shadow(false);
 }
 
-/// 启动时初始化悬浮条窗口（默认开启显示）
-pub fn setup_float_bar(app: &AppHandle) {
-    let Some(window) = app.get_webview_window(FLOAT_BAR_LABEL) else {
-        log::warn!("找不到 label={FLOAT_BAR_LABEL} 的窗口，跳过悬浮顶栏初始化");
-        return;
-    };
+/// Create only on demand. A disabled bar does not need a hidden WebView.
+pub fn create_float_bar(app: &AppHandle) -> Result<(), String> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == FLOAT_BAR_LABEL)
+        .ok_or_else(|| "缺少悬浮条配置".to_string())?;
+    let window = WebviewWindowBuilder::from_config(app, config)
+        .and_then(|b| b.build())
+        .map_err(|e| e.to_string())?;
 
     let _ = window.set_decorations(false);
     let _ = window.set_shadow(false);
@@ -208,17 +213,11 @@ pub fn setup_float_bar(app: &AppHandle) {
     }
 
     *PLACEMENT.lock().unwrap() = BarPlacement::default();
-    if let Some(state) = app.try_state::<AppState>() {
-        if let Ok(Some(saved)) = state.db.get_setting("float_bar_center_x") {
-            if let Ok(x) = saved.parse::<f64>() {
-                PLACEMENT.lock().unwrap().anchor = Some(x);
-            }
-        }
-    }
+    PLACEMENT.lock().unwrap().anchor = app.state::<AppState>().settings().float_bar_center_x;
 
     let (enabled, pinned, position) = app
         .try_state::<AppState>()
-        .and_then(|state| settings::get_settings_from_db(&state.db).ok())
+        .map(|state| state.settings())
         .map(|s| {
             (
                 s.float_bar_enabled,
@@ -232,13 +231,14 @@ pub fn setup_float_bar(app: &AppHandle) {
     align_float_bar_to_screen(&window, &position, pinned, None, None);
 
     if enabled {
-        let _ = window.show();
+        window.show().map_err(|e| e.to_string())?;
         let _ = window.set_always_on_top(true);
         log::info!("桌面悬浮顶栏已初始化并默认显示");
     } else {
         let _ = window.hide();
         log::info!("桌面悬浮顶栏设置关闭，保持隐藏");
     }
+    Ok(())
 }
 
 /// 前端悬停/离开时动态调整窗口大小与位置
@@ -256,7 +256,7 @@ pub async fn set_float_bar_expanded(
 
     let (db_pinned, position) = app
         .try_state::<AppState>()
-        .and_then(|state| settings::get_settings_from_db(&state.db).ok())
+        .map(|state| state.settings())
         .map(|s| (s.float_bar_pinned, s.float_bar_position))
         .unwrap_or((false, "top_center".to_string()));
 
@@ -279,10 +279,14 @@ pub async fn set_float_bar_expanded(
         return Ok(());
     }
     if let (Some(center_x), Some(state)) = (center_x_opt, app.try_state::<AppState>()) {
-        let db = state.db.clone();
+        let state = state.inner().clone();
         tauri::async_runtime::spawn_blocking(move || {
-            if let Err(error) = db.set_setting("float_bar_center_x", &center_x.to_string()) {
-                log::warn!("保存悬浮条位置失败: {error}");
+            if PLACEMENT.lock().unwrap().anchor != Some(center_x) {
+                return;
+            }
+            match state.patch(&serde_json::json!({"floatBarCenterX":center_x})) {
+                Ok(settings) => crate::commands::settings::publish(&app, &settings),
+                Err(error) => log::warn!("保存悬浮条位置失败: {error}"),
             }
         });
     }
@@ -294,79 +298,51 @@ pub async fn set_float_bar_expanded(
 #[tauri::command]
 pub async fn toggle_float_bar(app: AppHandle, enabled: Option<bool>) -> Result<bool, String> {
     let _guard = VISIBILITY.lock().await;
-    let db = &app.state::<AppState>().db;
-    let previous = settings::get_settings_from_db(db)
-        .map_err(|e| e.to_string())?
-        .float_bar_enabled;
+    let state = app.state::<AppState>().inner().clone();
+    let previous = state.settings().float_bar_enabled;
     let new_enabled = enabled.unwrap_or(!previous);
-    db.set_setting("float_bar_enabled", &new_enabled.to_string())
+    let save = |enabled: bool| {
+        let state = state.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            state.patch(&serde_json::json!({"floatBarEnabled":enabled}))
+        })
+    };
+    let current = save(new_enabled)
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
 
     let result = match app.get_webview_window(FLOAT_BAR_LABEL) {
         Some(window) if new_enabled => window.show().map_err(|e| e.to_string()),
         Some(window) => window.hide().map_err(|e| e.to_string()),
-        None if new_enabled => {
-            let config = app
-                .config()
-                .app
-                .windows
-                .iter()
-                .find(|w| w.label == FLOAT_BAR_LABEL);
-            config
-                .ok_or_else(|| "缺少悬浮条配置".to_string())
-                .and_then(|config| {
-                    WebviewWindowBuilder::from_config(&app, config)
-                        .and_then(|builder| builder.build())
-                        .map_err(|e| e.to_string())?;
-                    setup_float_bar(&app);
-                    Ok(())
-                })
-        }
+        None if new_enabled => create_float_bar(&app),
         None => Ok(()),
     };
     if let Err(error) = result {
-        let _ = db.set_setting("float_bar_enabled", &previous.to_string());
+        let restored = save(previous)
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        crate::commands::settings::publish(&app, &restored);
         return Err(error);
     }
+    crate::commands::settings::publish(&app, &current);
     let _ = app.emit("float-bar-status-changed", new_enabled);
     Ok(new_enabled)
 }
 
-/// The startup pricing check is complete and the user has disabled the bar.
+/// Release the disabled bar after pending UI work completes.
 /// Re-check under the toggle lock so a quick reopen always wins.
 #[tauri::command]
 pub async fn release_hidden_float(window: WebviewWindow) -> Result<(), String> {
     let _guard = VISIBILITY.lock().await;
-    if window.label() == FLOAT_BAR_LABEL && !window.is_visible().map_err(|e| e.to_string())? {
-        let db = &window.state::<AppState>().db;
-        if !settings::get_settings_from_db(db)
-            .map_err(|e| e.to_string())?
-            .float_bar_enabled
-        {
-            window.destroy().map_err(|e| e.to_string())?;
-            log::info!("已释放关闭的悬浮条");
-        }
+    if window.label() == FLOAT_BAR_LABEL
+        && !window.is_visible().map_err(|e| e.to_string())?
+        && !window.state::<AppState>().settings().float_bar_enabled
+    {
+        window.destroy().map_err(|e| e.to_string())?;
+        log::info!("已释放关闭的悬浮条");
     }
-    Ok(())
-}
-
-/// 重新校准悬浮条位置（居中 / 靠右 / 靠左）
-#[tauri::command]
-pub async fn reposition_float_bar(app: AppHandle, position: Option<String>) -> Result<(), String> {
-    let Some(window) = app.get_webview_window(FLOAT_BAR_LABEL) else {
-        return Err("float_bar window not found".to_string());
-    };
-
-    *PLACEMENT.lock().unwrap() = BarPlacement::default();
-
-    let pinned = app
-        .try_state::<AppState>()
-        .and_then(|state| settings::get_settings_from_db(&state.db).ok())
-        .map(|s| s.float_bar_pinned)
-        .unwrap_or(false);
-
-    let pos = position.unwrap_or_else(|| "top_center".to_string());
-    align_float_bar_to_screen(&window, &pos, pinned, None, None);
     Ok(())
 }
 

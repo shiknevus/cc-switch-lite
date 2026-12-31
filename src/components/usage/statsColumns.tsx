@@ -164,6 +164,7 @@ export function PerformanceHeaders(props: StatsSortProps) {
       <SortableHeader
         {...props}
         sortKey="successRate"
+        help={<HelpTip title={t("usage.successRate")} align="end">{t("usage.successHelp")}</HelpTip>}
         className={usageTable.groupGap}
       >
         {t("usage.successRate")}
@@ -212,6 +213,7 @@ export function PerformanceCells({
 }: {
   stat: SpeedTotals & { successRate: number };
 }) {
+  const { t } = useTranslation();
   const exactSpeed = getStatsSpeed(stat);
   const estimatedSpeed =
     exactSpeed == null ? getStatsEstimatedSpeed(stat) : null;
@@ -227,7 +229,13 @@ export function PerformanceCells({
       <td className={cn(usageTable.td, usageTable.groupGap)}>
         {stat.successRate.toFixed(stat.successRate >= 99.95 ? 0 : 1)}%
       </td>
-      <td className={cn(usageTable.td, speed == null && usageTable.muted)}>
+      <td
+        className={cn(usageTable.td, speed == null && usageTable.muted)}
+        title={speed == null ? t("usage.noTimingSample") : t("usage.speedDenominator", {
+          tokens: exactSpeed == null ? stat.estSpeedOutputTokens : stat.speedOutputTokens,
+          ms: exactSpeed == null ? stat.estSpeedDurationMs : stat.speedGenerationMs,
+        })}
+      >
         {speed == null ? (
           "—"
         ) : (
@@ -240,7 +248,10 @@ export function PerformanceCells({
           </>
         )}
       </td>
-      <td className={cn(usageTable.td, firstToken == null && usageTable.muted)}>
+      <td
+        className={cn(usageTable.td, firstToken == null && usageTable.muted)}
+        title={firstToken == null ? t("usage.noTimingSample") : undefined}
+      >
         {estimatedFirstToken != null && "≈"}
         {firstToken ?? "—"}
       </td>

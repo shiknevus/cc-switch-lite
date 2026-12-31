@@ -115,10 +115,7 @@ export function PricingEditModal({
       {isNew && (
         <div className="mb-6 flex items-center justify-between gap-3 rounded-panel border border-border bg-subtle px-3 py-2.5">
           <p className="text-caption text-fg-2">
-            {t(
-              "usage.modelsDevHint",
-              "无需手动填写，可从 models.dev 选择模型定价",
-            )}
+            {t("usage.modelsDevHint", { source: "models.dev" })}
           </p>
           <Button
             type="button"
@@ -128,7 +125,7 @@ export function PricingEditModal({
             className="shrink-0"
           >
             <Globe className="h-3.5 w-3.5" />
-            {t("usage.importFromModelsDev", "从 models.dev 导入")}
+            {t("usage.importFromModelsDev", { source: "models.dev" })}
           </Button>
         </div>
       )}

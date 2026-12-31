@@ -50,7 +50,8 @@ pub(super) fn open_reader(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
 /// 用调用方已打开的文件（调用方还要从同一句柄取元数据时用）。
 pub fn reader_from_file(path: &Path, file: File) -> io::Result<Box<dyn BufRead + Send>> {
     if is_compressed(path) {
-        let decoder = zstd::stream::read::Decoder::new(file)?;
+        let mut decoder = zstd::stream::read::Decoder::new(file)?;
+        decoder.window_log_max(26)?;
         Ok(Box::new(BufReader::with_capacity(READER_CAPACITY, decoder)))
     } else {
         Ok(Box::new(BufReader::with_capacity(READER_CAPACITY, file)))

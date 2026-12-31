@@ -3,7 +3,38 @@ use crate::error::AppError;
 use crate::services::sql_helpers::{fresh_input_sql, INPUT_TOKEN_SEMANTICS_FRESH};
 use rusqlite::Connection;
 
-const SCHEMA_VERSION: i64 = 1;
+pub(super) const SCHEMA_VERSION: i64 = 2;
+pub(super) const LITE_ID: i64 = 0x43434C54; // CCLT
+
+// Reject unmarked foreign databases before switching journal mode or writing
+// an application ID. Pre-Lite-ID versions use the small statistics-only schema.
+pub(super) fn is_legacy_lite(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%')
+            OR (EXISTS(SELECT 1 FROM pragma_table_info('proxy_request_logs') WHERE name='request_id' AND pk>0)
+            AND EXISTS(SELECT 1 FROM pragma_table_info('session_log_sync') WHERE name='file_path')
+            AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'
+                AND name NOT IN ('providers','settings','model_pricing','proxy_request_logs','usage_daily_rollups',
+                                 'session_log_sync','session_usage_dedup')))", [],|r|r.get(0))
+}
+
+pub(super) fn check_rollup_migration(conn: &Connection) -> Result<(), AppError> {
+    let unsupported:bool=conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('usage_daily_rollups') WHERE name='data_source' AND pk>0)
+             AND (EXISTS(SELECT 1 FROM pragma_table_xinfo('usage_daily_rollups')
+                    WHERE name NOT IN ('date','app_type','provider_id','model','request_model','pricing_model',
+                    'request_count','success_count','input_tokens','output_tokens','cache_read_tokens',
+                    'cache_creation_tokens','input_token_semantics','total_cost_usd','avg_latency_ms','data_source'))
+                  OR EXISTS(SELECT 1 FROM sqlite_schema WHERE tbl_name='usage_daily_rollups'
+                        AND (type='trigger' OR (type='index' AND sql IS NOT NULL AND name!='idx_usage_rollups_app_date'))))",
+        [],|r|r.get(0))?;
+    if unsupported {
+        return Err(AppError::Database(
+            "旧汇总表含有无法安全迁移的自定义字段或索引，已保留原库。".into(),
+        ));
+    }
+    Ok(())
+}
 
 fn ensure_column(
     conn: &Connection,
@@ -26,7 +57,7 @@ fn ensure_column(
 }
 
 /// Old rollup tables used a shorter primary key. Adding columns does not
-/// change that key, so request_model / pricing_model would collapse together.
+/// change that key. Source is independent of provider (e.g. AGY proxy refills).
 fn rebuild_rollup_primary_key(conn: &Connection) -> Result<(), AppError> {
     let mut stmt = conn
         .prepare("SELECT name, pk FROM pragma_table_info('usage_daily_rollups')")
@@ -48,13 +79,14 @@ fn rebuild_rollup_primary_key(conn: &Connection) -> Result<(), AppError> {
     if !saw_row {
         return Ok(());
     }
-    const NEEDED: [&str; 6] = [
+    const NEEDED: [&str; 7] = [
         "date",
         "app_type",
         "provider_id",
         "model",
         "request_model",
         "pricing_model",
+        "data_source",
     ];
     if NEEDED
         .iter()
@@ -81,10 +113,11 @@ fn rebuild_rollup_primary_key(conn: &Connection) -> Result<(), AppError> {
             input_token_semantics INTEGER NOT NULL DEFAULT 2,
             total_cost_usd TEXT NOT NULL DEFAULT '0',
             avg_latency_ms INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (date, app_type, provider_id, model, request_model, pricing_model)
+            data_source TEXT NOT NULL DEFAULT 'proxy',
+            PRIMARY KEY (date, app_type, provider_id, model, request_model, pricing_model, data_source)
         );
         INSERT INTO usage_daily_rollups__rebuild (
-            date, app_type, provider_id, model, request_model, pricing_model,
+            date, app_type, provider_id, model, request_model, pricing_model, data_source,
             request_count, success_count, input_tokens, output_tokens,
             cache_read_tokens, cache_creation_tokens, input_token_semantics,
             total_cost_usd, avg_latency_ms
@@ -96,6 +129,7 @@ fn rebuild_rollup_primary_key(conn: &Connection) -> Result<(), AppError> {
             model,
             COALESCE(request_model, ''),
             COALESCE(pricing_model, ''),
+            data_source,
             COALESCE(SUM(request_count), 0),
             COALESCE(SUM(success_count), 0),
             COALESCE(SUM({fresh_input}), 0),
@@ -109,7 +143,7 @@ fn rebuild_rollup_primary_key(conn: &Connection) -> Result<(), AppError> {
                 ELSE 0 END
         FROM usage_daily_rollups
         GROUP BY date, app_type, provider_id, model,
-                 COALESCE(request_model, ''), COALESCE(pricing_model, '');
+                 COALESCE(request_model, ''), COALESCE(pricing_model, ''), data_source;
         DROP TABLE usage_daily_rollups;
         ALTER TABLE usage_daily_rollups__rebuild RENAME TO usage_daily_rollups;"
     );
@@ -122,7 +156,10 @@ fn rebuild_rollup_primary_key(conn: &Connection) -> Result<(), AppError> {
 impl Database {
     pub(crate) fn create_tables(&self) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);
-        Self::create_tables_on_conn(&conn)
+        let tx = conn.unchecked_transaction()?;
+        Self::create_tables_on_conn(&tx)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn create_tables_on_conn(conn: &Connection) -> Result<(), AppError> {
@@ -218,7 +255,8 @@ impl Database {
                 input_token_semantics INTEGER NOT NULL DEFAULT 0,
                 total_cost_usd TEXT NOT NULL DEFAULT '0',
                 avg_latency_ms INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (date, app_type, provider_id, model, request_model, pricing_model)
+                data_source TEXT NOT NULL DEFAULT 'proxy',
+            PRIMARY KEY (date, app_type, provider_id, model, request_model, pricing_model, data_source)
             )",
             [],
         )
@@ -237,6 +275,18 @@ impl Database {
             [],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
+
+        // Old Lite daily totals lack request IDs. Keep potential replays for
+        // reconciliation without adding them to either details or totals.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS usage_legacy_review (
+                data_source TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                day TEXT NOT NULL,
+                model TEXT NOT NULL,
+                PRIMARY KEY(data_source, request_id)
+            );",
+        )?;
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS session_usage_dedup (
@@ -257,6 +307,20 @@ impl Database {
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS agy_proxy_attribution (
+                request_id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS usage_cost_pending (
+                request_id TEXT PRIMARY KEY,
+                date TEXT NOT NULL, app_type TEXT NOT NULL, provider_id TEXT NOT NULL,
+                model TEXT NOT NULL, request_model TEXT, pricing_model TEXT, data_source TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+                cache_read_tokens INTEGER NOT NULL, cache_creation_tokens INTEGER NOT NULL,
+                cache_creation_1h_tokens INTEGER NOT NULL, input_token_semantics INTEGER NOT NULL,
+                cost_multiplier TEXT NOT NULL, pricing_tier TEXT, created_at INTEGER NOT NULL
+            );"
+        )?;
         Self::migrate_schema(conn)?;
 
         conn.execute(
@@ -320,11 +384,36 @@ impl Database {
         Ok(())
     }
 
+    pub(super) fn classify_legacy_costs(conn: &Connection) -> Result<(), AppError> {
+        // Older MCode/OpenCode records lost the distinction between a native
+        // zero and an absent price. Preserve the recorded amount on upgrade.
+        conn.execute(
+            "UPDATE proxy_request_logs SET cost_origin='legacy'
+             WHERE cost_origin='unknown' AND (CAST(total_cost_usd AS REAL)<>0
+                OR data_source IN ('mcode_session','opencode_session'))",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn classify_legacy_rollups(conn: &Connection) -> Result<(), AppError> {
+        // Older AGY rollups could mix proxy refills with normal proxy usage.
+        // Without an attribution key a destructive rebuild would be ambiguous.
+        conn.execute_batch(
+            "UPDATE usage_daily_rollups SET data_source=CASE
+                WHEN app_type='codex' AND provider_id='_codex_session' THEN 'codex_session'
+                WHEN app_type='agy' AND provider_id='_agy_session' THEN 'agy_session'
+                WHEN app_type='agy' THEN 'legacy_agy'
+                WHEN app_type='claude' AND provider_id='_session' THEN 'legacy_session_log'
+                WHEN app_type='opencode' AND provider_id='_opencode_session' THEN 'legacy_opencode_session'
+                ELSE data_source END WHERE app_type IN ('agy', 'codex','claude','opencode');",
+        )?;
+        Ok(())
+    }
+
     fn migrate_schema(conn: &Connection) -> Result<(), AppError> {
-        // Column adds are idempotent. A shared full-version database can already
-        // have user_version >= 1 while still missing columns Lite queries, so the
-        // version number must not skip this pass. Only raise user_version when it
-        // is older than ours; never lower a newer version from the full app.
+        // Only private Lite databases enter this path at runtime. Column adds
+        // are idempotent so interrupted early-version migrations can be retried.
         conn.execute_batch("SAVEPOINT schema_migration")?;
         let result = (|| {
             // These columns were added after the first Lite/full-version databases.
@@ -498,7 +587,33 @@ impl Database {
                 "avg_latency_ms",
                 "INTEGER NOT NULL DEFAULT 0",
             )?;
+            if !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_daily_rollups') WHERE name='data_source')",
+                [], |r| r.get::<_,bool>(0)
+            )? {
+                ensure_column(conn, "usage_daily_rollups", "data_source", "TEXT NOT NULL DEFAULT 'proxy'")?;
+                Self::classify_legacy_rollups(conn)?;
+            }
             rebuild_rollup_primary_key(conn)?;
+            let legacy = !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_daily_rollups') WHERE name='legacy_cost_requests')",[],|r|r.get::<_,bool>(0))?;
+            for name in [
+                "estimated_requests",
+                "unpriced_requests",
+                "legacy_cost_requests",
+            ] {
+                ensure_column(
+                    conn,
+                    "usage_daily_rollups",
+                    name,
+                    "INTEGER NOT NULL DEFAULT 0",
+                )?;
+            }
+            if legacy {
+                conn.execute(
+                    "UPDATE usage_daily_rollups SET legacy_cost_requests=request_count",
+                    [],
+                )?;
+            }
 
             ensure_column(
                 conn,
@@ -530,6 +645,24 @@ impl Database {
             )?;
             ensure_column(conn, "proxy_request_logs", "reasoning_effort", "TEXT")?;
             ensure_column(conn, "proxy_request_logs", "pricing_tier", "TEXT")?;
+            ensure_column(
+                conn,
+                "proxy_request_logs",
+                "cost_origin",
+                "TEXT NOT NULL DEFAULT 'unknown'",
+            )?;
+            ensure_column(conn, "proxy_request_logs", "native_cost_usd", "TEXT")?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_usage_needs_price
+                ON proxy_request_logs(cost_origin) WHERE cost_origin IN ('unknown','estimated')
+                AND CAST(total_cost_usd AS REAL)=0 AND CAST(cost_multiplier AS REAL)>0;",
+            )?;
+            ensure_column(
+                conn,
+                "proxy_request_logs",
+                "cache_creation_1h_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
             conn.execute("CREATE INDEX IF NOT EXISTS idx_model_pricing_nocase ON model_pricing(model_id COLLATE NOCASE)", [])?;
 
             conn.execute(
@@ -537,8 +670,13 @@ impl Database {
                  ON proxy_request_logs(data_source, created_at)",
                 [],
             )?;
+            crate::services::usage_stats::install_usage_matches(conn)?;
             let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version <= SCHEMA_VERSION {
+                conn.pragma_update(None, "application_id", LITE_ID)?;
+            }
             if version < SCHEMA_VERSION {
+                Self::classify_legacy_costs(conn)?;
                 conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             }
             Ok::<(), AppError>(())
@@ -3183,6 +3321,7 @@ mod migration_tests {
                 "model",
                 "request_model",
                 "pricing_model",
+                "data_source",
             ]
         );
 

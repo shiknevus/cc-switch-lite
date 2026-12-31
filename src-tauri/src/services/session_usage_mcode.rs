@@ -28,19 +28,21 @@ pub fn sync_mcode_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     Ok(result)
 }
 
+fn load_watermark(db: &Database, key: &str) -> Result<i64, AppError> {
+    Ok(lock_conn!(db.conn).query_row(
+        "SELECT COALESCE(MAX(last_line_offset),0) FROM session_log_sync WHERE file_path=?1",
+        [key],
+        |r| r.get(0),
+    )?)
+}
+
 fn sync_from_database(
     db: &Database,
     source: &rusqlite::Connection,
     key: &str,
 ) -> Result<SessionSyncResult, AppError> {
     let mut result = SessionSyncResult::default();
-    let mut conn = lock_conn!(db.conn);
-    let tx = conn.transaction()?;
-    let mut cursor = tx.query_row(
-        "SELECT COALESCE(MAX(last_line_offset), 0) FROM session_log_sync WHERE file_path = ?1",
-        [&key],
-        |row| row.get::<_, i64>(0),
-    )?;
+    let mut cursor = load_watermark(db, key)?;
     let mut query = source.prepare(
         "SELECT id, session_id, model, ts, input_tokens,
                 output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, cost_usd
@@ -49,83 +51,95 @@ fn sync_from_database(
     let mut history = HistoryModels::prepare(source);
     let mut rows = query.query([cursor])?;
     result.files_scanned = 1;
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let session_id: String = row.get(1)?;
-        let ts: i64 = row.get(3)?;
-        let native_model: Option<String> = row.get(2)?;
-        let model = match native_model.as_deref() {
-            Some(native) => native
-                .split_once('/')
-                .map_or(native, |(_, model)| model)
-                .to_string(),
-            None => history
-                .lookup(&session_id, ts)
-                .unwrap_or_else(|| "unknown".into()),
-        };
-        let model = model.as_str();
-        let usage = TokenUsage {
-            input_tokens: row.get(4)?,
-            output_tokens: row.get::<_, u32>(5)?.saturating_add(row.get(6)?),
-            cache_read_tokens: row.get(7)?,
-            cache_creation_tokens: row.get(8)?,
-            cache_creation_1h_tokens: 0,
-            model: Some(model.into()),
-            message_id: None,
-        };
-        let native_cost: Option<f64> = row.get(9)?;
-        let native_cost = native_cost.filter(|cost| cost.is_finite() && *cost >= 0.0);
-        let cost = match native_cost {
-            Some(cost) => cost.to_string(),
-            None => {
-                let [.., total] = cost_columns(
-                    "mcode",
-                    &usage,
-                    find_model_pricing(&tx, model).as_ref(),
-                    Decimal::ONE,
-                );
-                total
-            }
-        };
-        let request_id = format!("mcode:{session_id}:{id}");
-        let changed = tx.execute(
+    // Resolve models and read the external SQLite file without holding Lite's
+    // write lock. Commit a bounded group and its watermark atomically.
+    loop {
+        let mut batch = Vec::with_capacity(128);
+        while batch.len() < 128 {
+            let Some(row) = rows.next()? else { break };
+            let id: i64 = row.get(0)?;
+            let session_id: String = row.get(1)?;
+            let ts: i64 = row.get(3)?;
+            let native_model: Option<String> = row.get(2)?;
+            let model = match native_model.as_deref() {
+                Some(native) => native
+                    .split_once('/')
+                    .map_or(native, |(_, model)| model)
+                    .to_string(),
+                None => history
+                    .lookup(&session_id, ts)
+                    .unwrap_or_else(|| "unknown".into()),
+            };
+            let usage = TokenUsage {
+                input_tokens: row.get(4)?,
+                output_tokens: row.get::<_, u32>(5)?.saturating_add(row.get(6)?),
+                cache_read_tokens: row.get(7)?,
+                cache_creation_tokens: row.get(8)?,
+                cache_creation_1h_tokens: 0,
+                model: Some(model),
+                message_id: None,
+            };
+            let native_cost: Option<f64> = row.get(9)?;
+            let native_cost = native_cost.filter(|cost| cost.is_finite() && *cost >= 0.0);
+            batch.push((id, session_id, ts, native_model, usage, native_cost));
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let mut conn = lock_conn!(db.conn);
+        let tx = conn.transaction()?;
+        for (id, session_id, ts, native_model, usage, native_cost) in batch {
+            let model = usage.model.as_deref().unwrap_or("unknown");
+            let mut amounts = std::array::from_fn(|_| "0".to_owned());
+            let origin = if let Some(cost) = native_cost {
+                amounts[4] = cost.to_string();
+                "native"
+            } else {
+                let pricing = find_model_pricing(&tx, model);
+                amounts = cost_columns("mcode", &usage, pricing.as_ref(), Decimal::ONE);
+                super::session_usage::calculated_origin(pricing.is_some(), &amounts[4])
+            };
+            let request_id = format!("mcode:{session_id}:{id}");
+            let changed = tx.prepare_cached(
             "INSERT OR IGNORE INTO proxy_request_logs (
                 request_id, provider_id, app_type, model, request_model,
                 input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                 input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
                 total_cost_usd, latency_ms, status_code, session_id, provider_type,
-                is_streaming, cost_multiplier, created_at, data_source, input_token_semantics
+                is_streaming, cost_multiplier, created_at, data_source, input_token_semantics,
+                native_cost_usd, cost_origin
              ) VALUES (?1, '_mcode_session', 'mcode', ?2, ?2, ?3, ?4, ?5, ?6,
-                       '0', '0', '0', '0', ?7, 0, 200, ?8, 'mcode_session', 1, '1', ?9, 'mcode_session', ?10)",
+                       ?13, ?14, ?15, ?16, ?7, 0, 200, ?8, 'mcode_session', 1, '1', ?9, 'mcode_session', ?10, ?11, ?12)"
+            )?.execute(
             params![request_id, model, usage.input_tokens, usage.output_tokens,
-                usage.cache_read_tokens, usage.cache_creation_tokens, cost, session_id,
-                ts / 1000, INPUT_TOKEN_SEMANTICS_FRESH],
+                usage.cache_read_tokens, usage.cache_creation_tokens, amounts[4], session_id,
+                ts / 1000, INPUT_TOKEN_SEMANTICS_FRESH,native_cost.map(|v|v.to_string()),origin,
+                amounts[0],amounts[1],amounts[2],amounts[3]],
         )?;
-        // MCode 不认识的模型报 0（用户加的供应商都是），之后会按价格表回填，所以也要记下档位
-        if changed > 0 && native_cost.is_none_or(|cost| cost == 0.0) {
-            // 用户加的供应商写成 `custom_provider:<供应商 ID>/<模型>`
-            let provider = native_model
-                .as_deref()
-                .and_then(|native| native.strip_prefix("custom_provider:"))
-                .and_then(|native| native.split_once('/'))
-                .map(|(provider, _)| provider);
-            Database::apply_session_peak_pricing(
-                &tx,
-                &request_id,
-                model,
-                provider,
-                Some(ts / 1000),
-            )?;
+            if changed > 0 && native_cost.is_none() {
+                // 用户加的供应商写成 `custom_provider:<供应商 ID>/<模型>`
+                let provider = native_model
+                    .as_deref()
+                    .and_then(|native| native.strip_prefix("custom_provider:"))
+                    .and_then(|native| native.split_once('/'))
+                    .map(|(provider, _)| provider);
+                Database::apply_session_peak_pricing(
+                    &tx,
+                    &request_id,
+                    model,
+                    provider,
+                    Some(ts / 1000),
+                )?;
+            }
+            result.imported += changed as u32;
+            result.skipped += u32::from(changed == 0);
+            cursor = id;
         }
-        result.imported += changed as u32;
-        result.skipped += u32::from(changed == 0);
-        cursor = id;
+        save_watermark(&tx, key, cursor)?;
+        tx.commit()?;
     }
     drop(rows);
-    // Commit the watermark with the imported rows; pruned logs must never be reimported.
-    save_watermark(&tx, key, cursor)?;
-    fill_from_messages(&tx, source, key, cursor)?;
-    tx.commit()?;
+    fill_from_messages(db, source, key, cursor)?;
     Ok(result)
 }
 
@@ -166,13 +180,7 @@ fn sync_advisor_from_database(
         [settled_before],
         |row| row.get::<_, i64>(0),
     )?;
-    let mut conn = lock_conn!(db.conn);
-    let tx = conn.transaction()?;
-    let cursor = tx.query_row(
-        "SELECT COALESCE(MAX(last_line_offset), 0) FROM session_log_sync WHERE file_path = ?1",
-        [key],
-        |row| row.get::<_, i64>(0),
-    )?;
+    let cursor = load_watermark(db, key)?;
     let mark = settled_mark.max(cursor);
     result.files_scanned = 1;
     if mark > cursor {
@@ -183,19 +191,30 @@ fn sync_advisor_from_database(
             let message_id: String = row.get(2)?;
             let created_at_ms: i64 = row.get(3)?;
             let data_json: String = row.get(4)?;
-            for usage in advisor_usages(&data_json, &session_id, &message_id, id) {
-                if already_recorded_in_usage_table(source, &session_id, &usage, created_at_ms) {
-                    continue;
-                }
+            let requests = advisor_usages(&data_json, &session_id, &message_id, id)
+                .into_iter()
+                .filter(|usage| {
+                    !already_recorded_in_usage_table(source, &session_id, usage, created_at_ms)
+                })
+                .collect::<Vec<_>>();
+            if requests.is_empty() {
+                continue;
+            }
+            let mut conn = lock_conn!(db.conn);
+            let tx = conn.transaction()?;
+            for usage in requests {
                 let changed = insert_advisor_usage(&tx, &session_id, &usage, created_at_ms)?;
                 result.imported += changed;
                 result.skipped += u32::from(changed == 0);
             }
+            save_watermark(&tx, key, id)?;
+            tx.commit()?;
         }
-        drop(rows);
+        let mut conn = lock_conn!(db.conn);
+        let tx = conn.transaction()?;
+        save_watermark(&tx, key, mark)?;
+        tx.commit()?;
     }
-    save_watermark(&tx, key, mark)?;
-    tx.commit()?;
     Ok(result)
 }
 
@@ -355,7 +374,7 @@ fn insert_advisor_usage(
     );
     // 咨询失败时也会消耗一部分 token，这里只统计用量，状态统一记成功；
     // 成没成以 MCode 自己的消息行为准。
-    let changed = tx.execute(
+    let changed = tx.prepare_cached(
         "INSERT OR IGNORE INTO proxy_request_logs (
             request_id, provider_id, app_type, model, request_model,
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
@@ -363,7 +382,8 @@ fn insert_advisor_usage(
             total_cost_usd, latency_ms, status_code, session_id, provider_type,
             is_streaming, cost_multiplier, created_at, data_source, input_token_semantics
          ) VALUES (?1, '_mcode_advisor', 'mcode', ?2, ?2, ?3, ?4, ?5, '0',
-                   '0', '0', '0', '0', ?6, ?7, 200, ?8, 'mcode_advisor', 1, '1', ?9, 'mcode_advisor', ?10)",
+                   '0', '0', '0', '0', ?6, ?7, 200, ?8, 'mcode_advisor', 1, '1', ?9, 'mcode_advisor', ?10)"
+        )?.execute(
         params![
             usage.request_id,
             model,
@@ -417,7 +437,7 @@ const MESSAGE_SETTLE_MS: i64 = 10 * 60 * 1000;
 /// 已经对上、或已超过 [`MESSAGE_SETTLE_MS`] 的行，所以每次同步只回查最近几分钟的行。
 /// 旧版没有消息行表、没有 turn_id 列或没有这些字段时什么都不做，耗时照旧记 0。
 fn fill_from_messages(
-    tx: &rusqlite::Transaction,
+    db: &Database,
     source: &rusqlite::Connection,
     key: &str,
     cursor: i64,
@@ -443,11 +463,8 @@ fn fill_from_messages(
     };
     // 只补计时的版本用的是 `#timing`；换一个键，让它已经扫过的行再补一次模型。
     let message_key = format!("{key}#message");
-    let mut mark = tx.query_row(
-        "SELECT COALESCE(MAX(last_line_offset), 0) FROM session_log_sync WHERE file_path = ?1",
-        [&message_key],
-        |row| row.get::<_, i64>(0),
-    )?;
+    let mut mark = load_watermark(db, &message_key)?;
+    let initial_mark = mark;
     let settled_before = chrono::Utc::now().timestamp_millis() - MESSAGE_SETTLE_MS;
     let mut settling = true;
     let mut rows = usage.query([mark, cursor])?;
@@ -476,32 +493,42 @@ fn fill_from_messages(
             .optional()?
             .unwrap_or_default();
         let timing = timing_of(request, decode);
+        let native_cost: Option<f64> = row.get(6)?;
+        let conn = lock_conn!(db.conn);
+        let tx = conn.unchecked_transaction()?;
         if let Some((latency_ms, first_token_ms)) = timing {
             // 只补没有计时的行；被裁剪掉的明细不存在，更新不到。
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE proxy_request_logs SET latency_ms = ?2, first_token_ms = ?3
                  WHERE request_id = ?1 AND latency_ms = 0",
-                params![request_id, latency_ms, first_token_ms],
-            )?;
+            )?
+            .execute(params![request_id, latency_ms, first_token_ms])?;
         }
         if let Some(model) = non_empty(model) {
-            let changed = tx.execute(
-                "UPDATE proxy_request_logs SET model = ?2, request_model = ?2
+            let changed = tx
+                .prepare_cached(
+                    "UPDATE proxy_request_logs SET model = ?2, request_model = ?2
                  WHERE request_id = ?1 AND model = 'unknown'",
-                params![request_id, model],
-            )?;
+                )?
+                .execute(params![request_id, model])?;
             // MCode 自己报了费用的行只补模型
-            let native_cost: Option<f64> = row.get(6)?;
-            if changed > 0 && !native_cost.is_some_and(|cost| cost.is_finite() && cost > 0.0) {
-                Database::price_recovered_session_log(tx, &request_id, &model, ts / 1000)?;
+            if changed > 0 && !native_cost.is_some_and(|cost| cost.is_finite() && cost >= 0.0) {
+                Database::price_recovered_session_log(&tx, &request_id, &model, ts / 1000)?;
             }
         }
+        tx.commit()?;
         settling &= timing.is_some() || ts < settled_before;
         if settling {
             mark = id;
         }
     }
-    save_watermark(tx, &message_key, mark)
+    if mark != initial_mark {
+        let mut conn = lock_conn!(db.conn);
+        let tx = conn.transaction()?;
+        save_watermark(&tx, &message_key, mark)?;
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 /// （耗时, 首字）。缺请求时长就没有计时；解码时长不合理时只留耗时。
@@ -682,7 +709,7 @@ mod tests {
         );
     }
 
-    /// 两家设置不同时按日志里的供应商 ID 认；MCode 给自定义供应商报的费用是 0，照样分时段。
+    /// 两家设置不同时按日志里的供应商 ID 认；MCode 未提供原价时按所选供应商分时段。
     #[test]
     fn mcode_custom_provider_prefix_picks_the_peak_pricing_setting() {
         let source = rusqlite::Connection::open_in_memory().unwrap();
@@ -694,8 +721,8 @@ mod tests {
             output_tokens INTEGER,reasoning_tokens INTEGER,cache_read_tokens INTEGER,
             cache_write_tokens INTEGER,cost_usd REAL);
             INSERT INTO local_runtime_token_usage VALUES
-            (1,'s1','custom_provider:official/deepseek-v4.1-flash',1797818400000,1000000,0,0,0,0,0),
-            (2,'s1','custom_provider:relay/deepseek-v4.1-flash',1797818400000,1000000,0,0,0,0,0);",
+            (1,'s1','custom_provider:official/deepseek-v4.1-flash',1797818400000,1000000,0,0,0,0,NULL),
+            (2,'s1','custom_provider:relay/deepseek-v4.1-flash',1797818400000,1000000,0,0,0,0,NULL);",
             )
             .unwrap();
         let db = Database::memory().unwrap();
@@ -952,7 +979,8 @@ mod tests {
             .unwrap();
         let expected = [
             ("MiniMax-M3.1-Flash", 0.15, 0.15),
-            ("MiniMax-M3", 0.6, 0.6),
+            // An explicitly reported zero remains native even after a model correction.
+            ("MiniMax-M3", 0., 0.),
             // A cost MCode reported itself stays as is.
             ("MiniMax-M3", 0.0, 0.5),
             // Telemetry without a usable model name: still unknown.

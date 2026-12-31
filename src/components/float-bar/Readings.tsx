@@ -89,16 +89,17 @@ export function useRequestReading(log?: RequestLog) {
   const estimate = exact == null ? formatEstimatedTokensPerSecond(log) : null;
   const speed = exact ?? (estimate ? "≈" + estimate : "—");
   const costState = isAgyUsagePending(log) ? "…" : isUnpricedUsage(log) ? t("usage.unpriced") : null;
-  const cost = costState ?? money(log.totalCostUsd, 4);
+  const prefix = log.costOrigin === "estimated" ? "≈" : "";
+  const cost = costState ?? prefix + money(log.totalCostUsd, 4);
   const output = fmtInt(log.outputTokens, locale);
   const client = appName(log.appType);
   const success = log.statusCode >= 200 && log.statusCode < 300;
   const model = log.model || log.requestModel || t("common.unknown");
   const status = t("usage.statusCode") + " " + log.statusCode;
   const text = [
-    [timestamp, client, model, status],
+    [timestamp, client, model, status, t(`usage.origin.${log.costOrigin}`)],
     [t("usage.firstToken") + " " + firstToken, t("usage.speed") + " " + speed + (speed === "—" ? "" : " tok/s")],
-    [t("usage.outputTokens") + " " + output + " tokens", t("usage.cost") + " " + (costState ?? money(log.totalCostUsd, 6) + " " + currency)],
+    [t("usage.outputTokens") + " " + output + " tokens", t("usage.cost") + " " + (costState ?? prefix + money(log.totalCostUsd, 6) + " " + currency)],
   ].map((line) => line.join(" · ")).join("\n");
   return {
     time, timestamp, firstToken, speed, cost, client, success, model, status, text,

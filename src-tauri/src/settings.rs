@@ -17,6 +17,10 @@ pub struct UsageDisplaySettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub float_bar_center_x: Option<f64>,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_theme")]
@@ -72,6 +76,8 @@ fn default_true() -> bool {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            revision: 0,
+            float_bar_center_x: None,
             language: default_language(),
             theme: default_theme(),
             usage_dashboard_refresh_interval_ms: default_refresh_interval(),
@@ -103,8 +109,29 @@ fn parse_stored_bool(value: &str, default: bool) -> bool {
 }
 
 pub fn get_settings_from_db(db: &Database) -> Result<AppSettings, AppError> {
+    read_settings(&lock_conn!(db.conn))
+}
+
+fn read_settings(conn: &rusqlite::Connection) -> Result<AppSettings, AppError> {
     let mut settings = AppSettings::default();
-    let map = db.get_all_settings()?;
+    let map = conn
+        .prepare(
+            "SELECT key,value FROM settings WHERE value IS NOT NULL AND key IN (
+        'language','theme','usage_dashboard_refresh_interval_ms','session_auto_sync_enabled',
+        'launch_on_startup','minimize_to_tray_on_close','silent_startup','float_bar_enabled',
+        'float_bar_auto_hide','float_bar_center_x','float_bar_position','float_bar_pinned',
+        'usage_display','settings_revision')",
+        )?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<HashMap<_, _>, _>>()?;
+    settings.revision = map
+        .get("settings_revision")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_default();
+    settings.float_bar_center_x = map
+        .get("float_bar_center_x")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite());
 
     if let Some(lang) = map.get("language") {
         settings.language = lang.clone();
@@ -150,114 +177,91 @@ pub fn get_settings_from_db(db: &Database) -> Result<AppSettings, AppError> {
     Ok(settings)
 }
 
-pub fn save_settings_to_db(db: &Database, settings: &AppSettings) -> Result<(), AppError> {
-    let mut conn = lock_conn!(db.conn);
-    let tx = conn.transaction()?;
-    tx.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        rusqlite::params!["language", &settings.language],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        rusqlite::params!["theme", &settings.theme],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        rusqlite::params![
-            "usage_dashboard_refresh_interval_ms",
-            settings.usage_dashboard_refresh_interval_ms.to_string()
-        ],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        rusqlite::params![
-            "session_auto_sync_enabled",
-            if settings.session_auto_sync_enabled {
-                "true"
-            } else {
-                "false"
-            }
-        ],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        rusqlite::params![
-            "minimize_to_tray_on_close",
-            if settings.minimize_to_tray_on_close {
-                "true"
-            } else {
-                "false"
-            }
-        ],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        rusqlite::params![
-            "launch_on_startup",
-            if settings.launch_on_startup {
-                "true"
-            } else {
-                "false"
-            }
-        ],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        rusqlite::params![
-            "silent_startup",
-            if settings.silent_startup {
-                "true"
-            } else {
-                "false"
-            }
-        ],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        rusqlite::params![
-            "float_bar_enabled",
-            if settings.float_bar_enabled {
-                "true"
-            } else {
-                "false"
-            }
-        ],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        rusqlite::params![
-            "float_bar_auto_hide",
-            if settings.float_bar_auto_hide {
-                "true"
-            } else {
-                "false"
-            }
-        ],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        rusqlite::params!["float_bar_position", &settings.float_bar_position],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        rusqlite::params![
-            "float_bar_pinned",
-            if settings.float_bar_pinned {
-                "true"
-            } else {
-                "false"
-            }
-        ],
-    )?;
-    if let Some(ref display) = settings.usage_display {
-        let json = serde_json::to_string(display)
-            .map_err(|error| AppError::JsonSerialize { source: error })?;
-        tx.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-            rusqlite::params!["usage_display", json],
-        )?;
+fn merge_fields(current: &mut serde_json::Value, patch: &serde_json::Value) {
+    if patch.as_object().is_some_and(|v| v.is_empty()) {
+        *current = patch.clone();
+        return;
     }
+    if let (Some(object), Some(changes)) = (current.as_object_mut(), patch.as_object()) {
+        for (name, value) in changes {
+            merge_fields(object.entry(name).or_insert(serde_json::Value::Null), value);
+        }
+    } else {
+        *current = patch.clone();
+    }
+}
+
+fn db_key(field: &str) -> Option<&'static str> {
+    Some(match field {
+        "language" => "language",
+        "theme" => "theme",
+        "usageDisplay" => "usage_display",
+        "usageDashboardRefreshIntervalMs" => "usage_dashboard_refresh_interval_ms",
+        "sessionAutoSyncEnabled" => "session_auto_sync_enabled",
+        "minimizeToTrayOnClose" => "minimize_to_tray_on_close",
+        "launchOnStartup" => "launch_on_startup",
+        "silentStartup" => "silent_startup",
+        "floatBarEnabled" => "float_bar_enabled",
+        "floatBarAutoHide" => "float_bar_auto_hide",
+        "floatBarPosition" => "float_bar_position",
+        "floatBarPinned" => "float_bar_pinned",
+        "floatBarCenterX" => "float_bar_center_x",
+        _ => return None,
+    })
+}
+
+/// Merge only submitted fields against the latest committed settings. A
+/// concurrent change of the same field follows SQLite's commit order.
+pub(crate) fn patch_settings(
+    db: &Database,
+    patch: &serde_json::Value,
+    before_commit: impl FnOnce(&AppSettings) -> Result<(), AppError>,
+) -> Result<AppSettings, AppError> {
+    let fields = patch
+        .as_object()
+        .ok_or_else(|| AppError::InvalidInput("设置必须是对象".into()))?;
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let previous = read_settings(&tx)?;
+    let mut merged =
+        serde_json::to_value(&previous).map_err(|source| AppError::JsonSerialize { source })?;
+    merge_fields(&mut merged, patch);
+    let mut current: AppSettings = serde_json::from_value(merged)
+        .map_err(|e| AppError::InvalidInput(format!("设置类型无效: {e}")))?;
+    current.revision = previous.revision.saturating_add(1);
+    let validated =
+        serde_json::to_value(&current).map_err(|source| AppError::JsonSerialize { source })?;
+    let write = |key: &str, value: &str| -> Result<(), AppError> {
+        tx.execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value",
+            [key, value],
+        )?;
+        Ok(())
+    };
+    for field in fields.keys() {
+        let key =
+            db_key(field).ok_or_else(|| AppError::InvalidInput(format!("未知设置字段 {field}")))?;
+        let value = &validated[field];
+        if value.is_null() {
+            tx.execute("DELETE FROM settings WHERE key=?1", [key])?;
+        } else if let Some(text) = value.as_str() {
+            write(key, text)?;
+        } else {
+            write(key, &value.to_string())?;
+        }
+    }
+    write("settings_revision", &current.revision.to_string())?;
+    before_commit(&previous)?;
     tx.commit()?;
+    Ok(current)
+}
+
+#[cfg(test)]
+fn save_settings_to_db(db: &Database, settings: &AppSettings) -> Result<(), AppError> {
+    let mut patch = serde_json::to_value(settings).unwrap();
+    patch.as_object_mut().unwrap().remove("revision");
+    patch_settings(db, &patch, |_| Ok(()))?;
     Ok(())
 }
 
@@ -358,5 +362,49 @@ mod tests {
         let settings = get_settings_from_db(&db).expect("读取设置");
         assert!(!settings.launch_on_startup);
         assert!(!settings.silent_startup);
+    }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+    use crate::store::AppState;
+    use serde_json::json;
+    use std::sync::Arc;
+    #[test]
+    fn interleaved_windows_only_update_submitted_fields() -> Result<(), AppError> {
+        let state = AppState::new(Arc::new(Database::memory()?))?;
+        let second = state.clone();
+        state.patch(&json!({"language":"zh-TW","theme":"dark","sessionAutoSyncEnabled":false,"usageDisplay":{"currency":"CNY","exchangeRates":{"CNY":7.1}}}))?;
+        second.patch(&json!({"floatBarPinned":true,"floatBarPosition":"top_left","floatBarCenterX":523.5,"usageDisplay":{"trendChartType":"cost"}}))?;
+        state.patch(&json!({"theme":"light","usageDisplay":{"exchangeRates":{"JPY":158.2}}}))?;
+        let settings = get_settings_from_db(&state.db)?;
+        assert_eq!(settings.revision, 3);
+        assert_eq!(settings.theme, "light");
+        assert_eq!(second.settings().language, "zh-TW");
+        assert!(!settings.session_auto_sync_enabled);
+        assert!(settings.float_bar_pinned);
+        assert_eq!(settings.float_bar_position, "top_left");
+        assert_eq!(settings.float_bar_center_x, Some(523.5));
+        let display = settings.usage_display.unwrap();
+        assert_eq!(display.currency.as_deref(), Some("CNY"));
+        assert_eq!(display.exchange_rates.unwrap().len(), 2);
+        assert_eq!(display.trend_chart_type.as_deref(), Some("cost"));
+        assert!(state.patch(&json!({"theme":"dark","bad":0})).is_err());
+        assert_eq!(state.settings().revision, 3);
+        assert_eq!(get_settings_from_db(&state.db)?.theme, "light");
+        Ok(())
+    }
+    #[test]
+    fn nullable_unrelated_values_and_busy_usage_writer_do_not_block_ui_reads(
+    ) -> Result<(), AppError> {
+        let db = Arc::new(Database::memory()?);
+        lock_conn!(db.conn).execute_batch(
+            "INSERT INTO settings VALUES('other',NULL),('minimize_to_tray_on_close','false')",
+        )?;
+        let state = AppState::new(db.clone())?;
+        let _guard = lock_conn!(db.conn);
+        assert!(!state.settings().minimize_to_tray_on_close);
+        Ok(())
     }
 }

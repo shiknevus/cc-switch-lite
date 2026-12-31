@@ -1,6 +1,6 @@
 //! 开机自启：往系统里登记一条启动项，让本程序随系统启动。
 //!
-//! 与完整版共用同一套历史数据，但自启项名必须区分开：注册表 HKCU\Run 与
+//! Lite 与完整版的自启项名必须区分开：注册表 HKCU\Run 与
 //! macOS 登录项都按 `app_name` 取值，轻量版若沿用 "CC Switch" 会覆盖完整版
 //! 的启动项，卸载其中一个就把另一个的自启一起抹掉。
 //!
@@ -19,17 +19,36 @@ pub const SILENT_ARG: &str = "--silent";
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
-    use winreg::enums::{RegType, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
-    use winreg::{RegKey, RegValue};
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
+    use winreg::RegKey;
 
     const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     const STARTUP_APPROVED_KEY: &str =
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-    const TASK_MANAGER_OVERRIDE_ENABLED_VALUE: [u8; 12] = [
-        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
+    fn optional<T>(value: std::io::Result<T>) -> Result<Option<T>, AppError> {
+        match value {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(AppError::Message(format!("访问 Windows 启动项失败: {e}"))),
+        }
+    }
+
+    fn disabled_by_user() -> Result<bool, AppError> {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let Some(key) = optional(hkcu.open_subkey_with_flags(STARTUP_APPROVED_KEY, KEY_READ))?
+        else {
+            return Ok(false);
+        };
+        Ok(optional(key.get_raw_value(APP_NAME))?
+            .is_some_and(|entry| entry.bytes.first().is_some_and(|b| b % 2 != 0)))
+    }
 
     pub fn enable(silent: bool) -> Result<(), AppError> {
+        if disabled_by_user()? {
+            return Err(AppError::Message(
+                "Windows 任务管理器已禁用此启动项，请先在启动应用中启用。".into(),
+            ));
+        }
         let exe_path = std::env::current_exe()
             .map_err(|e| AppError::Message(format!("无法获取当前程序路径: {e}")))?;
 
@@ -50,25 +69,14 @@ mod platform {
             .set_value(APP_NAME, &cmd)
             .map_err(|e| AppError::Message(format!("写入开机自启注册表失败: {e}")))?;
 
-        // 确保未被 Windows 任务管理器禁用（StartupApproved 写入 0x02 启用态）
-        if let Ok(reg) = hkcu.open_subkey_with_flags(STARTUP_APPROVED_KEY, KEY_SET_VALUE) {
-            let _ = reg.set_raw_value(
-                APP_NAME,
-                &RegValue {
-                    vtype: RegType::REG_BINARY,
-                    bytes: TASK_MANAGER_OVERRIDE_ENABLED_VALUE.to_vec(),
-                },
-            );
-        }
-
         log::info!("Windows 注册表开机自启已登记: {cmd}");
         Ok(())
     }
 
     pub fn disable() -> Result<(), AppError> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        if let Ok(run_key) = hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
-            let _ = run_key.delete_value(APP_NAME);
+        if let Some(run_key) = optional(hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE))? {
+            optional(run_key.delete_value(APP_NAME))?;
         }
         log::info!("Windows 注册表开机自启已清除: {APP_NAME}");
         Ok(())
@@ -76,26 +84,10 @@ mod platform {
 
     pub fn is_enabled() -> Result<bool, AppError> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let run_key = match hkcu.open_subkey_with_flags(RUN_KEY, KEY_READ) {
-            Ok(k) => k,
-            Err(_) => return Ok(false),
-        };
-
-        if run_key.get_value::<String, _>(APP_NAME).is_err() {
+        let Some(run_key) = optional(hkcu.open_subkey_with_flags(RUN_KEY, KEY_READ))? else {
             return Ok(false);
-        }
-
-        // 检查任务管理器 StartupApproved 状态
-        if let Ok(approved_key) = hkcu.open_subkey_with_flags(STARTUP_APPROVED_KEY, KEY_READ) {
-            if let Ok(raw_val) = approved_key.get_raw_value(APP_NAME) {
-                // 第一个字节为奇数（如 0x03）表示被用户在任务管理器中显式禁用
-                if raw_val.bytes.first().is_some_and(|&b| b % 2 != 0) {
-                    return Ok(false);
-                }
-            }
-        }
-
-        Ok(true)
+        };
+        Ok(optional(run_key.get_value::<String, _>(APP_NAME))?.is_some() && !disabled_by_user()?)
     }
 }
 
@@ -105,7 +97,7 @@ mod platform {
     use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 
     #[cfg(target_os = "macos")]
-    fn macos_app_bundle_path(exe_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    pub(super) fn macos_app_bundle_path(exe_path: &std::path::Path) -> Option<std::path::PathBuf> {
         let path_str = exe_path.to_string_lossy();
         let app_pos = path_str.find(".app/Contents/MacOS/")?;
         Some(std::path::PathBuf::from(&path_str[..app_pos + 4]))
@@ -212,11 +204,11 @@ mod tests {
         let exe =
             std::path::Path::new("/Applications/CC Switch Lite.app/Contents/MacOS/CC Switch Lite");
         assert_eq!(
-            macos_app_bundle_path(exe),
+            platform::macos_app_bundle_path(exe),
             Some(std::path::PathBuf::from("/Applications/CC Switch Lite.app"))
         );
         assert_eq!(
-            macos_app_bundle_path(std::path::Path::new("/usr/local/bin/x")),
+            platform::macos_app_bundle_path(std::path::Path::new("/usr/local/bin/x")),
             None
         );
     }

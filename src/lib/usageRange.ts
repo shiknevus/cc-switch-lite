@@ -1,7 +1,6 @@
 import type { UsageRangePreset, UsageRangeSelection } from "@/types/usage";
 
 const DAY_SECONDS = 24 * 60 * 60;
-const DAY_MS = DAY_SECONDS * 1000;
 
 export interface ResolvedUsageRange {
   startDate: number;
@@ -18,9 +17,19 @@ function getPresetLookbackStart(
   nowMs: number,
 ): number {
   const dayCount = preset === "7d" ? 7 : preset === "14d" ? 14 : 30;
-  return Math.floor(
-    getStartOfLocalDayDate(nowMs - (dayCount - 1) * DAY_MS).getTime() / 1000,
-  );
+  const first = getStartOfLocalDayDate(nowMs);
+  first.setDate(first.getDate() - dayCount + 1);
+  return Math.floor(first.getTime() / 1000);
+}
+
+/** Minute-only controls choose the first or last second of that minute.
+ * Timestamps already supplied in seconds are left unchanged by the range resolver. */
+export function withLocalMinute(ts: number, value: string, field: "start" | "end"): number {
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) return ts;
+  const [h, m] = value.split(":").map(Number);
+  const base = new Date(ts * 1000);
+  base.setHours(h, m, field === "end" ? 59 : 0, 0);
+  return Math.floor(base.getTime() / 1000);
 }
 
 export function resolveUsageRange(

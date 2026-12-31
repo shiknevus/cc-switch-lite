@@ -1,4 +1,5 @@
 import { useCallback } from "react";
+import { QueryNotice } from "./QueryNotice";
 import { useTranslation } from "react-i18next";
 import { useProviderStats } from "@/lib/query/usage";
 import { TablePagination, useClientPagination } from "./TablePagination";
@@ -40,13 +41,14 @@ export function ProviderStatsTable({
   const { t, i18n } = useTranslation();
   const { money, moneyTitle } = useMoneyFormat();
   const locale = getLocaleFromLanguage(getResolvedLang(i18n));
-  const { data: stats, isLoading } = useProviderStats(
+  const statsQuery = useProviderStats(
     range,
     { appType, providerName, model },
     {
       refetchInterval: refreshIntervalMs > 0 ? refreshIntervalMs : false,
     },
   );
+  const { data: stats, isLoading } = statsQuery;
 
   // 画板：默认按请求数排序（后端按成本排）；点表头换列、再点反过来。名称按界面上显示的标签排
   const getName = useCallback(
@@ -59,12 +61,14 @@ export function ProviderStatsTable({
     JSON.stringify([range, appType, providerName, model, sort]),
   );
 
+  if (statsQuery.error && !stats) return <QueryNotice query={statsQuery} />;
   if (isLoading) {
     return <div className={usageTable.skeleton} />;
   }
 
   return (
     <div className="flex flex-col">
+      <QueryNotice query={statsQuery} />
       <div className={usageTable.scroller}>
         {/* 和请求日志同一套列组与取宽：按内容取宽、至少铺满面板，放不下横向滚动 */}
         <table

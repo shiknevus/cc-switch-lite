@@ -9,6 +9,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { ChevronDown, Loader2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { QueryNotice } from "./QueryNotice";
 import { Notice } from "@/components/ui/notice";
 import { useUsageFirstDate, useUsageTrends } from "@/lib/query/usage";
 import { cn } from "@/lib/utils";
@@ -135,12 +136,7 @@ function metricValue(
 ): number {
   if (metric === "requests") return stat.requestCount ?? 0;
   if (metric === "cost") return parseFiniteNumber(stat.totalCost) ?? 0;
-  return (
-    stat.totalInputTokens +
-    stat.totalOutputTokens +
-    stat.totalCacheCreationTokens +
-    stat.totalCacheReadTokens
-  );
+  return stat.totalTokens;
 }
 
 /** 热力图选中的连续本地日期闭区间 `[start, end]`（均为本地零点） */
@@ -405,7 +401,7 @@ function useAllSpansDailyTrends(
   const refetchInterval = refreshIntervalMs > 0 ? refreshIntervalMs : false;
   const firstDateQuery = useUsageFirstDate(filters, { refetchInterval });
   const today = startOfDay(new Date());
-  const spanCount = firstDateQuery.isSuccess
+  const spanCount = firstDateQuery.data !== undefined
     ? spanCountFor(firstDateQuery.data, today)
     : null;
   const startKey = dayKey(spanStart(today, (spanCount ?? 1) - 1));
@@ -429,6 +425,7 @@ function useAllSpansDailyTrends(
     spanCount: spanCount ?? 1,
     trends: trendsQuery.data,
     isLoading: firstDateQuery.isPending || trendsQuery.isLoading,
+    failedQuery: firstDateQuery.error ? firstDateQuery : trendsQuery,
   };
 }
 
@@ -577,7 +574,7 @@ export function UsageHeatmap({
   const language = i18n.resolvedLanguage || i18n.language || "en";
   const locale = getLocaleFromLanguage(language);
 
-  const { spanCount, trends, isLoading } = useAllSpansDailyTrends(
+  const { spanCount, trends, isLoading, failedQuery } = useAllSpansDailyTrends(
     { appType, providerName, model },
     refreshIntervalMs,
   );
@@ -721,7 +718,8 @@ export function UsageHeatmap({
         </span>
       </div>
 
-      {isLoading ? (
+      <QueryNotice query={failedQuery} />
+      {failedQuery.error && !trends ? null : isLoading ? (
         <div className="flex h-[150px] items-center justify-center">
           <Loader2 className="h-5 w-5 animate-spin text-fg-3" />
         </div>

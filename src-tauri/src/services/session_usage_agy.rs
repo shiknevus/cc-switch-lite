@@ -79,10 +79,18 @@ fn sync_agy_usage_from_files_with_cursors(
     if files.is_empty() {
         return Ok(result);
     }
+    // v1.3 and v1.4 used different separators on Windows.
+    let normalized: HashMap<_, _> = cursors
+        .iter()
+        .filter(|(key, _)| key.starts_with("agy:") || key.ends_with("transcript.jsonl"))
+        .map(|(key, cursor)| (key.replace('\\', "/"), cursor))
+        .collect();
     for (session_id, path) in files {
         result.files_scanned += 1;
         let cursor_key = format!("agy:{}", path.to_string_lossy());
-        let cursor = cursors.get(&cursor_key);
+        let cursor = cursors
+            .get(&cursor_key)
+            .or_else(|| normalized.get(&cursor_key.replace('\\', "/")).copied());
         let metadata = match std::fs::metadata(&path) {
             Ok(meta) => meta,
             Err(e) => {
@@ -96,7 +104,7 @@ fn sync_agy_usage_from_files_with_cursors(
         let size = metadata.len() as i64;
         // Revisit unchanged transcripts once to recover usage their export does not carry.
         let native_state = native_models::native_state_fingerprint(&path);
-        let parser_state = format!("v7:{native_state}");
+        let parser_state = format!("v9:{native_state}");
         if cursor.is_some_and(|c| {
             c.last_modified == modified
                 && c.last_byte_offset == Some(size)
@@ -114,23 +122,44 @@ fn sync_agy_usage_from_files_with_cursors(
         };
         // Pre-1.4 Lite recorded transcript.jsonl steps under Gemini IDs. Record their
         // new IDs as seen before replay, including steps already rolled into a day.
-        if cursor.is_none() && transcript.is_some() {
+        if cursor
+            .and_then(|c| c.parser_state.as_deref())
+            .is_none_or(|s| !s.starts_with("v9:"))
+        {
             let legacy = path.with_file_name("transcript.jsonl");
-            if let Some(old) = cursors.get(legacy.to_string_lossy().as_ref()) {
-                let conn = lock_conn!(db.conn);
-                let tx = conn.unchecked_transaction()?;
-                for step in rows
-                    .iter()
+            let old = normalized
+                .get(&legacy.to_string_lossy().replace('\\', "/"))
+                .filter(|_| cursor.is_none() && transcript.is_some());
+            let conn = lock_conn!(db.conn);
+            let tx = conn.unchecked_transaction()?;
+            let prefix = format!("gemini_session:{session_id}:step_");
+            let upper = format!("{prefix}~");
+            let known = tx.prepare(
+                "SELECT request_id FROM proxy_request_logs WHERE request_id>=?1 AND request_id<?2
+                 UNION SELECT request_id FROM session_usage_dedup
+                 WHERE data_source='gemini_session' AND request_id>=?1 AND request_id<?2"
+            )?.query_map([&prefix,&upper],|r|r.get::<_,String>(0))?.collect::<Result<HashSet<_>,_>>()?;
+            // An exported transcript need not include all the native steps.
+            // Preserve exact Gemini IDs even if the .db is all that remains.
+            let steps: Vec<u64> = if known.is_empty() {
+                rows.iter()
                     .filter(|row| row_tokens(row)[..3] != [0; 3])
-                    .take(old.last_line_offset.max(0) as usize)
-                    .filter_map(|r| r["step_index"].as_u64())
-                {
-                    let id = format!("agy:{session_id}:{step}");
-                    tx.execute("INSERT OR IGNORE INTO session_usage_dedup(data_source,request_id,semantic_id,has_entry_id)
-                        VALUES ('agy_session',?1,?1,1)", [&id])?;
-                }
-                tx.commit()?;
+                    .filter_map(|row| row["step_index"].as_u64())
+                    .take(old.map_or(0, |c| c.last_line_offset.max(0) as usize))
+                    .collect()
+            } else {
+                known
+                    .iter()
+                    .filter_map(|id| id.strip_prefix(&prefix)?.parse().ok())
+                    .collect()
+            };
+            for step in steps {
+                let legacy_id = format!("{prefix}{step}");
+                let id = format!("agy:{session_id}:{step}");
+                tx.execute("INSERT OR IGNORE INTO session_usage_dedup(data_source,request_id,semantic_id,has_entry_id)
+                    VALUES ('agy_session',?1,?2,1)", [&id,&legacy_id])?;
             }
+            tx.commit()?;
         }
         // Transcripts written before 2026-10-10 carry no token counts, so a completed
         // response without any is recovered from the native database like a missing one.
@@ -322,7 +351,11 @@ fn import_records_with_cursor(
             continue;
         };
         if row["type"] == "USER_INPUT" {
-            if let Some(model) = row["content"].as_str().and_then(model_from_settings_change) {
+            if let Some(model) = row["selected_model"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| row["content"].as_str().and_then(model_from_settings_change))
+            {
                 current_model = Some(model);
             }
         } else if row["type"] == "PLANNER_RESPONSE" {
@@ -416,7 +449,9 @@ fn import_records_with_cursor(
                 step,
                 tokens,
                 known_model(row),
-                agy::timestamp(row).unwrap_or(0) / 1000,
+                agy::timestamp(row)
+                    .or_else(|| recovered_by_step.get(&step).map(|step| step.timestamp_ms))
+                    .map(|ms| ms / 1000),
                 false,
             ))
         });
@@ -428,7 +463,7 @@ fn import_records_with_cursor(
                 step.index,
                 step.tokens.map(|tokens| tokens as i64),
                 step.generation.model.as_deref(),
-                step.timestamp_ms / 1000,
+                Some(step.timestamp_ms / 1000),
                 true,
             )
         });
@@ -452,6 +487,12 @@ fn import_records_with_cursor(
         )?
         .execute([&id])?;
     }
+    let mut invalid = rows
+        .iter()
+        .filter(|row| {
+            is_response(row) && row_tokens(row) != [0; 4] && row["step_index"].as_u64().is_none()
+        })
+        .count();
     let mut pricing_cache = HashMap::new();
     let (mut imported, mut skipped) = (0, 0);
     for (step, [input, output, cache, write], recorded_model, created_at, recovered_only) in
@@ -460,6 +501,10 @@ fn import_records_with_cursor(
         if input == 0 && output == 0 && cache == 0 && write == 0 {
             continue;
         }
+        let Some(created_at) = created_at.filter(|ts| *ts > 0) else {
+            invalid += 1;
+            continue;
+        };
         let id = format!("agy:{session}:{step}");
         // Persist a tombstone with the row so retention never imports pruned history again.
         let fresh = tx
@@ -551,6 +596,10 @@ fn import_records_with_cursor(
             [input, output, cache, write],
         );
         // 原生库记的是精确值；读不到时耗时记 0、首字记 NULL，和其它会话日志一样表示「没有计时」。
+        let origin = super::session_usage::calculated_origin(
+            pricing_cache.get(&model).is_some_and(Option::is_some),
+            &total_cost,
+        );
         let timing = timing_by_step.get(&step);
         let latency_ms = timing.map_or(0, |t| t.latency_ms);
         let first_token_ms = timing.map(|t| t.first_token_ms);
@@ -559,8 +608,8 @@ fn import_records_with_cursor(
             // If retention already removed it, its tombstone still forbids resurrection.
             // Timing is only ever filled in: an unreadable native database keeps what was stored.
             let changed = tx
-                .prepare_cached("UPDATE proxy_request_logs SET model=?2,request_model=?7,input_tokens=?3,output_tokens=?4,cache_read_tokens=?5,cache_creation_tokens=?6,input_cost_usd=?8,output_cost_usd=?9,cache_read_cost_usd=?10,cache_creation_cost_usd=?11,total_cost_usd=?12,latency_ms=CASE WHEN ?13>0 THEN ?13 ELSE latency_ms END,first_token_ms=COALESCE(?14,first_token_ms) WHERE request_id=?1 AND (model!=?2 OR request_model!=?7 OR input_tokens!=?3 OR output_tokens!=?4 OR cache_read_tokens!=?5 OR cache_creation_tokens!=?6 OR (pricing_tier IS NULL AND total_cost_usd!=?12) OR (?13>0 AND latency_ms!=?13) OR (?14 IS NOT NULL AND first_token_ms IS NOT ?14)) AND data_source='agy_session'")?
-                .execute(params![id,model,input,output,cache,write,display,input_cost,output_cost,cache_cost,write_cost,total_cost,latency_ms,first_token_ms])?;
+                .prepare_cached("UPDATE proxy_request_logs SET model=?2,request_model=?7,input_tokens=?3,output_tokens=?4,cache_read_tokens=?5,cache_creation_tokens=?6,input_cost_usd=?8,output_cost_usd=?9,cache_read_cost_usd=?10,cache_creation_cost_usd=?11,total_cost_usd=?12,cost_origin=?15,latency_ms=CASE WHEN ?13>0 THEN ?13 ELSE latency_ms END,first_token_ms=COALESCE(?14,first_token_ms) WHERE request_id=?1 AND (model!=?2 OR request_model!=?7 OR input_tokens!=?3 OR output_tokens!=?4 OR cache_read_tokens!=?5 OR cache_creation_tokens!=?6 OR (cost_origin IN ('estimated','unknown') AND ?15!='unknown' AND pricing_tier IS NULL AND total_cost_usd!=?12) OR (?13>0 AND latency_ms!=?13) OR (?14 IS NOT NULL AND first_token_ms IS NOT ?14)) AND data_source='agy_session'")?
+                .execute(params![id,model,input,output,cache,write,display,input_cost,output_cost,cache_cost,write_cost,total_cost,latency_ms,first_token_ms,origin])?;
             if changed > 0 {
                 Database::apply_session_peak_pricing(&tx, &id, &model, None, Some(created_at))?;
             }
@@ -577,25 +626,25 @@ fn import_records_with_cursor(
             request_id,provider_id,app_type,model,request_model,input_tokens,output_tokens,
             cache_read_tokens,cache_creation_tokens,input_cost_usd,output_cost_usd,
             cache_read_cost_usd,cache_creation_cost_usd,total_cost_usd,latency_ms,first_token_ms,status_code,
-            session_id,provider_type,is_streaming,cost_multiplier,created_at,data_source,input_token_semantics
-        ) VALUES (?1,?18,'agy',?2,?10,?3,?4,?5,?6,?11,?12,?13,?14,?15,?16,?17,200,?7,'agy_session',1,'1',?8,'agy_session',?9)
+            session_id,provider_type,is_streaming,cost_multiplier,created_at,data_source,input_token_semantics,cost_origin
+        ) VALUES (?1,?18,'agy',?2,?10,?3,?4,?5,?6,?11,?12,?13,?14,?15,?16,?17,200,?7,'agy_session',1,'1',?8,'agy_session',?9,?19)
         ON CONFLICT(request_id) DO UPDATE SET
             input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
             cache_read_tokens=excluded.cache_read_tokens, cache_creation_tokens=excluded.cache_creation_tokens,
             input_token_semantics=excluded.input_token_semantics, data_source=excluded.data_source,
             input_cost_usd=excluded.input_cost_usd, output_cost_usd=excluded.output_cost_usd,
             cache_read_cost_usd=excluded.cache_read_cost_usd, cache_creation_cost_usd=excluded.cache_creation_cost_usd,
-            total_cost_usd=excluded.total_cost_usd, cost_multiplier=excluded.cost_multiplier, pricing_model=excluded.model
+            total_cost_usd=excluded.total_cost_usd, cost_multiplier=excluded.cost_multiplier, pricing_model=excluded.model,cost_origin=excluded.cost_origin
         WHERE app_type='agy' AND data_source='proxy' AND is_streaming=1
           AND input_tokens=0 AND output_tokens=0 AND cache_read_tokens=0 AND cache_creation_tokens=0")?
-        .execute(params![id, model, input, output, cache, write, session, created_at, INPUT_TOKEN_SEMANTICS_FRESH, display, input_cost, output_cost, cache_cost, write_cost, total_cost, latency_ms, first_token_ms, provider_id])?;
+        .execute(params![id, model, input, output, cache, write, session, created_at, INPUT_TOKEN_SEMANTICS_FRESH, display, input_cost, output_cost, cache_cost, write_cost, total_cost, latency_ms, first_token_ms, provider_id,origin])?;
         if inserted > 0 {
             Database::apply_session_peak_pricing(&tx, &id, &model, None, Some(created_at))?;
         }
         imported += inserted as u32;
         skipped += u32::from(inserted == 0);
     }
-    if let Some(cursor) = sync_cursor {
+    if let Some(cursor) = sync_cursor.as_ref().filter(|_| invalid == 0) {
         let parser_state = native_ok.then_some(cursor.native_state);
         tx.prepare_cached(
             "INSERT OR REPLACE INTO session_log_sync
@@ -610,6 +659,16 @@ fn import_records_with_cursor(
         ])?;
     }
     tx.commit()?;
+    if !native_ok && sync_cursor.is_some() {
+        return Err(AppError::Config(
+            "原生步骤或计时信息读取失败，已保留本次有效记录并暂缓游标".into(),
+        ));
+    }
+    if invalid > 0 {
+        return Err(AppError::Config(format!(
+            "Antigravity 有 {invalid} 条用量缺少步骤编号或有效时间，已暂缓游标"
+        )));
+    }
     if removed > 0 && imported == 0 {
         crate::usage_events::notify_log_recorded();
     }
@@ -680,7 +739,7 @@ mod tests {
         std::fs::create_dir_all(&conversations).unwrap();
         let transcript = logs.join("transcript_full.jsonl");
         let exported = json!({
-            "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "step_index": 1, "created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE", "status": "DONE",
             "input_tokens": 21, "output_tokens": 3
         });
         std::fs::write(&transcript, format!("{exported}\n")).unwrap();
@@ -744,7 +803,7 @@ mod tests {
         assert_eq!(sync_agy_usage(&db).unwrap().imported, 0);
 
         let late = json!({
-            "step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "step_index": 2, "created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE", "status": "DONE",
             "input_tokens": 63, "output_tokens": 7
         });
         std::fs::write(&transcript, format!("{exported}\n{late}\n")).unwrap();
@@ -771,14 +830,14 @@ mod tests {
         let transcript = logs.join("transcript_full.jsonl");
         let rows = [
             json!({"step_index":0,"type":"USER_INPUT","content":"<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.8 Flash (High).\n</USER_SETTINGS_CHANGE>"}),
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE"}),
-            json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":0,"output_tokens":0}),
+            json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE"}),
+            json!({"step_index":2,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":0,"output_tokens":0}),
             // No native counters: still skipped.
-            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE"}),
+            json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE"}),
             // Transcript counts win over native counters.
-            json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":7,"output_tokens":3}),
+            json!({"step_index":4,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":7,"output_tokens":3}),
             // Copied from another session by a fork: counted there, not here.
-            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE"}),
+            json!({"step_index":5,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE"}),
         ];
         let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
         std::fs::write(&transcript, text).unwrap();
@@ -826,7 +885,7 @@ mod tests {
             assert_eq!((kept.1, kept.2, kept.3, kept.4), (7, 3, 0, 0));
             // A cursor written by the previous parser must not hide the history.
             conn.execute_batch(
-                "UPDATE session_log_sync SET parser_state=replace(parser_state,'v7:','v6:');
+                "UPDATE session_log_sync SET parser_state=replace(parser_state,'v9:','v8:');
                  DELETE FROM proxy_request_logs WHERE request_id='agy:history:1';
                  DELETE FROM session_usage_dedup WHERE request_id='agy:history:1';",
             )
@@ -846,8 +905,8 @@ mod tests {
         let path = dir.path().join("conversations/subagent.db");
         let db = Database::memory().unwrap();
         let mut rows = vec![
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":80,"output_tokens":12,"cache_read_tokens":20}),
-            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"unknown","input_tokens":100,"output_tokens":5}),
+            json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":80,"output_tokens":12,"cache_read_tokens":20}),
+            json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"unknown","input_tokens":100,"output_tokens":5}),
         ];
         assert_eq!(
             import_records(&db, "subagent", &rows, Some(&source)).unwrap(),
@@ -945,8 +1004,8 @@ mod tests {
         let db = Database::memory().unwrap();
         let rows = vec![
             json!({"step_index":0,"type":"USER_INPUT","content":"changed setting `Model Selection` from None to Gemini 4 Argon (Medium). No need to comment"}),
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":10}),
-            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":10,"model":"explicit-model"}),
+            json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":10}),
+            json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":10,"model":"explicit-model"}),
         ];
         assert_eq!(
             import_records(&db, "session", &rows, Some(&source)).unwrap(),
@@ -994,8 +1053,8 @@ mod tests {
         );
         let db = Database::memory().unwrap();
         let rows = vec![
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1000}),
-            json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1000}),
+            json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1000}),
+            json!({"step_index":2,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1000}),
         ];
         assert_eq!(
             import_records(&db, "acp", &rows, Some(&source)).unwrap(),
@@ -1035,9 +1094,9 @@ mod tests {
         );
         let db = Database::memory().unwrap();
         let rows = vec![
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
-            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
-            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+            json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+            json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+            json!({"step_index":5,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
         ];
         assert_eq!(
             import_records(&db, "browser-subagent", &rows, Some(&source)).unwrap(),
@@ -1088,8 +1147,8 @@ mod tests {
         );
         let db = Database::memory().unwrap();
         let rows = vec![
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
-            json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-tiered-high","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+            json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
+            json!({"step_index":2,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-tiered-high","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
         ];
         assert_eq!(
             import_records(&db, "tiered", &rows, Some(&source)).unwrap(),
@@ -1137,8 +1196,8 @@ mod tests {
             .join("brain/timed/.system_generated/logs/transcript_full.jsonl");
         let db = Database::memory().unwrap();
         let rows = vec![
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-argon-high","input_tokens":4988,"output_tokens":257}),
-            json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-argon-high","input_tokens":2483,"output_tokens":4145}),
+            json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-argon-high","input_tokens":4988,"output_tokens":257}),
+            json!({"step_index":2,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-argon-high","input_tokens":2483,"output_tokens":4145}),
         ];
         let timing = |conn: &rusqlite::Connection, step: u64| -> (i64, Option<i64>) {
             conn.query_row(
@@ -1216,8 +1275,7 @@ mod tests {
     #[test]
     fn agy_rewritten_counters_update_retained_rows_without_reimporting_pruned_rows() {
         let db = Database::memory().unwrap();
-        let mut row =
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":10});
+        let mut row = json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":10});
         assert_eq!(
             import_records(&db, "s", &[row.clone()], None).unwrap(),
             (1, 0)
@@ -1243,7 +1301,7 @@ mod tests {
     fn agy_usage_is_exact_deduplicated_and_survives_retention() {
         let db = Database::memory().unwrap();
         let rows = vec![
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":11830,"output_tokens":137,"cache_read_tokens":25}),
+            json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":11830,"output_tokens":137,"cache_read_tokens":25}),
         ];
         assert_eq!(import_records(&db, "session", &rows, None).unwrap(), (1, 0));
         assert_eq!(import_records(&db, "session", &rows, None).unwrap(), (0, 1));
@@ -1261,8 +1319,8 @@ mod tests {
         let db = Database::memory().unwrap();
         // 实测 agy 1.5.20：选了变体，会话日志的 `model` 就是带标记的 ID
         let rows = vec![
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-3.5-flash@high","input_tokens":1000,"output_tokens":7}),
-            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"claude-sonnet-4@20250514","input_tokens":1000,"output_tokens":7}),
+            json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-3.5-flash@high","input_tokens":1000,"output_tokens":7}),
+            json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"claude-sonnet-4@20250514","input_tokens":1000,"output_tokens":7}),
         ];
         assert_eq!(import_records(&db, "v", &rows, None).unwrap(), (2, 0));
         let conn = db.conn.lock().unwrap();
@@ -1294,7 +1352,7 @@ mod tests {
         let db = Database::memory().unwrap();
         let rows = [
             json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"The user changed setting `Model Selection` from None to Gemini 3.8 Flash (High). No need to comment"}),
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":10,"output_tokens":5}),
+            json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":10,"output_tokens":5}),
         ];
         assert_eq!(import_records(&db, "models", &rows, None).unwrap(), (1, 0));
         let conn = db.conn.lock().unwrap();
@@ -1325,10 +1383,10 @@ mod tests {
         let db = Database::memory().unwrap();
         let rows = [
             json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"The user changed setting `Model Selection` from None to Gemini 3.8 Flash (High). No need to comment"}),
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":0}),
-            json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"Gemini 3.1 Pro (High)","input_tokens":1_000_000}),
-            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"Mystery Model","input_tokens":5}),
-            json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","model":"Claude Opus 4.6 (Thinking)","input_tokens":1_000_000}),
+            json!({"step_index":1,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":0}),
+            json!({"step_index":2,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"Gemini 3.1 Pro (High)","input_tokens":1_000_000}),
+            json!({"step_index":3,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"Mystery Model","input_tokens":5}),
+            json!({"step_index":4,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"Claude Opus 4.6 (Thinking)","input_tokens":1_000_000}),
         ];
         assert_eq!(import_records(&db, "priced", &rows, None).unwrap(), (4, 0));
         let conn = db.conn.lock().unwrap();
@@ -1355,8 +1413,7 @@ mod tests {
     #[test]
     fn agy_incomplete_steps_do_not_consume_dedup_ids() {
         let db = Database::memory().unwrap();
-        let mut row =
-            json!({"step_index":0,"type":"PLANNER_RESPONSE","status":"RUNNING","input_tokens":10});
+        let mut row = json!({"step_index":0,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"RUNNING","input_tokens":10});
         assert_eq!(
             import_records(&db, "s", &[row.clone()], None).unwrap(),
             (0, 0)
@@ -1376,7 +1433,7 @@ mod tests {
         let transcript = logs.join("transcript_full.jsonl");
         std::fs::write(
             &transcript,
-            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":80,\"output_tokens\":12}\n",
+            "{\"step_index\":1,\"created_at\":\"2020-02-01T00:00:00Z\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":80,\"output_tokens\":12}\n",
         )
         .unwrap();
 
@@ -1425,8 +1482,8 @@ mod tests {
         // 5. Appending a new step to transcript_full.jsonl invalidates the cursor and imports step 2.
         std::fs::write(
             &transcript,
-            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":80,\"output_tokens\":12}\n\
-             {\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-argon-high\",\"input_tokens\":50,\"output_tokens\":25}\n",
+            "{\"step_index\":1,\"created_at\":\"2020-02-01T00:00:00Z\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":80,\"output_tokens\":12}\n\
+             {\"step_index\":2,\"created_at\":\"2020-02-01T00:00:00Z\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-argon-high\",\"input_tokens\":50,\"output_tokens\":25}\n",
         )
         .unwrap();
         let r5 = sync_agy_usage_from_files(&db, agy::transcript_files_in_roots(&roots)).unwrap();
@@ -1442,14 +1499,14 @@ mod tests {
                 "main-1",
                 concat!(
                     "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nhello\\n</USER_REQUEST>\"}\n",
-                    "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":40,\"output_tokens\":10}\n",
+                    "{\"step_index\":1,\"created_at\":\"2020-02-01T00:00:00Z\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":40,\"output_tokens\":10}\n",
                 ),
             ),
             (
                 "subagent-1",
                 concat!(
                     "{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"subagent task\"}\n",
-                    "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":120,\"output_tokens\":30}\n",
+                    "{\"step_index\":1,\"created_at\":\"2020-02-01T00:00:00Z\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":120,\"output_tokens\":30}\n",
                 ),
             ),
         ] {
@@ -1654,8 +1711,8 @@ mod tests {
         std::fs::write(
             &parent_transcript,
             concat!(
-                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":1000,\"cache_read_tokens\":5000,\"output_tokens\":200}\n",
-                "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":800,\"cache_read_tokens\":6000,\"output_tokens\":150}\n",
+                "{\"step_index\":1,\"created_at\":\"2020-02-01T00:00:00Z\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":1000,\"cache_read_tokens\":5000,\"output_tokens\":200}\n",
+                "{\"step_index\":2,\"created_at\":\"2020-02-01T00:00:00Z\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":800,\"cache_read_tokens\":6000,\"output_tokens\":150}\n",
             ),
         )
         .unwrap();
@@ -1664,9 +1721,9 @@ mod tests {
         std::fs::write(
             &fork_transcript,
             concat!(
-                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":1000,\"cache_read_tokens\":5000,\"output_tokens\":200}\n",
-                "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":800,\"cache_read_tokens\":6000,\"output_tokens\":150}\n",
-                "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-carbon-high\",\"input_tokens\":400,\"cache_read_tokens\":6800,\"output_tokens\":90}\n",
+                "{\"step_index\":1,\"created_at\":\"2020-02-01T00:00:00Z\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":1000,\"cache_read_tokens\":5000,\"output_tokens\":200}\n",
+                "{\"step_index\":2,\"created_at\":\"2020-02-01T00:00:00Z\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":800,\"cache_read_tokens\":6000,\"output_tokens\":150}\n",
+                "{\"step_index\":3,\"created_at\":\"2020-02-01T00:00:00Z\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-carbon-high\",\"input_tokens\":400,\"cache_read_tokens\":6800,\"output_tokens\":90}\n",
             ),
         )
         .unwrap();
@@ -1772,7 +1829,7 @@ mod tests {
         std::fs::create_dir_all(&logs).unwrap();
         let legacy = logs.join("transcript.jsonl");
         let path = logs.join("transcript_full.jsonl");
-        let row = |step| json!({"step_index":step,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-test","input_tokens":23});
+        let row = |step| json!({"step_index":step,"created_at":"2020-02-01T00:00:00Z","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-test","input_tokens":23});
         std::fs::write(&path, format!("{}\n{}\n", row(1), row(2))).unwrap();
         crate::services::session_usage::update_sync_state(&db, &legacy.to_string_lossy(), 1, 1)?;
         let sync = || sync_agy_usage_from_files(&db, vec![("old".into(), path.clone())]);
@@ -1780,6 +1837,94 @@ mod tests {
         assert!(db.get_request_detail("agy:old:1")?.is_none());
         assert!(db.get_request_detail("agy:old:2")?.is_some());
         assert_eq!(sync()?.imported, 0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn old_windows_cursor_and_gemini_ids_survive_moves_and_archives() -> Result<(), AppError> {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("transcript.jsonl");
+        let row = |step| json!({"step_index":step,"created_at":1700000000,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":2});
+        std::fs::write(&path, format!("{}\n{}\n", row(2), row(1))).unwrap();
+        for archive in [false, true] {
+            let db = Database::memory()?;
+            lock_conn!(db.conn).execute_batch(
+                "INSERT INTO proxy_request_logs (request_id,provider_id,app_type,model,input_tokens,latency_ms,status_code,created_at,data_source)
+                VALUES('gemini_session:old:step_1','_gemini_session','gemini','m',2,0,200,1700000000,'gemini_session')"
+            )?;
+            if archive {
+                db.rollup_and_prune(30)?;
+            }
+            crate::services::session_usage::update_sync_state(
+                &db,
+                &path.to_string_lossy().replace('/', "\\"),
+                1,
+                1,
+            )?;
+            let sync = || sync_agy_usage_from_files(&db, vec![("old".into(), path.clone())]);
+            assert_eq!(sync()?.imported, 1);
+            assert_eq!(sync()?.imported, 0);
+            assert!(db.get_request_detail("agy:old:1")?.is_none());
+            assert!(db.get_request_detail("agy:old:2")?.is_some());
+            assert_eq!(
+                db.get_usage_summary(None, None, None, None, None)?
+                    .total_requests,
+                2
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exported_metadata_keeps_model_selection_without_prompt_or_tool_payloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("transcript.jsonl");
+        let private = "sample-prompt".repeat(40000);
+        let change = json!({"type":"USER_INPUT","step_index":1,"content":format!("changed setting `Model Selection` from None to Gemini 3.8 Flash. {private}")});
+        let response = json!({"type":"PLANNER_RESPONSE","step_index":2,"status":"DONE","created_at":1700000000,"input_tokens":7,"tool_calls":[private],"output":private});
+        std::fs::write(&path, format!("{change}\n{response}\n")).unwrap();
+        let rows = agy::records(&path).unwrap();
+        assert_eq!(rows[0]["selected_model"], "Gemini 3.8 Flash");
+        assert_eq!(rows[1]["input_tokens"], 7);
+        assert!(serde_json::to_string(&rows).unwrap().len() < 320);
+    }
+
+    #[test]
+    fn legacy_gemini_receipt_blocks_native_only_duplicated_step() -> Result<(), AppError> {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("native-only.db");
+        let native = native_models::write_test_database(
+            &path,
+            &[(1, 0, "gemini-4-argon"), (2, 1, "gemini-4-argon")],
+        );
+        native_models::set_test_step_usage(&native, 1, 0, 3, "");
+        native_models::set_test_step_usage(&native, 2, 1, 3, "");
+        drop(native);
+        let db = Database::memory()?;
+        lock_conn!(db.conn).execute_batch(
+            "INSERT INTO session_usage_dedup VALUES ('gemini_session','gemini_session:native-only:step_1','gemini_session:native-only:step_1',1);"
+        )?;
+        let result = sync_agy_usage_from_files(&db, vec![("native-only".into(), path)])?;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.imported, 1);
+        assert!(db.get_request_detail("agy:native-only:1")?.is_none());
+        assert!(db.get_request_detail("agy:native-only:2")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_time_never_creates_epoch_usage() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let row =
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":2});
+        assert!(import_records(&db, "invalid", &[row], None).is_err());
+        assert_eq!(db.get_first_usage_date(None, None, None)?, None);
         Ok(())
     }
 }

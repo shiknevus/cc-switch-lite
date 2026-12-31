@@ -44,15 +44,10 @@ import { settingsApi } from "@/lib/api/settings";
 import { usageApi } from "@/lib/api/usage";
 import {
   MODELS_DEV_SYNC_CONFIG_QUERY_KEY,
-  syncModelsDevPricing,
-} from "@/lib/modelsDevAutoSync";
-import { modelsDevQueryOptions } from "@/lib/modelsDev";
-import {
-  flattenModels,
-  formatPrice,
-  getCommonModelKeys,
+  modelsDevQueryOptions,
   type ModelsDevEntry,
-} from "@/lib/modelsDevPricing";
+  pricingPreview,
+} from "@/lib/modelsDev";
 import { usageKeys } from "@/lib/query/usage";
 import { formatRelativeTime } from "./format";
 import type { ModelsDevSyncConfig, ModelsDevSyncState } from "@/types/usage";
@@ -86,8 +81,11 @@ function AutoSyncDialog({ state, onClose, onSaved }: AutoSyncDialogProps) {
     ...modelsDevQueryOptions,
     retry: 1,
   });
-  const entries = useMemo(() => (data ? flattenModels(data) : []), [data]);
-  const commonModelKeys = useMemo(() => getCommonModelKeys(entries), [entries]);
+  const entries = useMemo(() => data ?? [], [data]);
+  const commonModelKeys = useMemo(
+    () => new Set(entries.filter((row) => row.common).map((row) => row.key)),
+    [entries],
+  );
 
   const effectiveSelectedKeys = useMemo(() => {
     const selected = new Set(selectedModelKeys);
@@ -103,6 +101,10 @@ function AutoSyncDialog({ state, onClose, onSaved }: AutoSyncDialogProps) {
     includeCommonModels,
     selectedModelKeys,
   ]);
+
+  const choices = useMemo(() => pricingPreview(
+    entries, effectiveSelectedKeys, selectedModelKeys, state.manualModelIds, state.deletedModelIds,
+  ), [entries, effectiveSelectedKeys, selectedModelKeys, state.manualModelIds, state.deletedModelIds]);
 
   const providers = useMemo(() => {
     const map = new Map<string, string>();
@@ -193,8 +195,7 @@ function AutoSyncDialog({ state, onClose, onSaved }: AutoSyncDialogProps) {
         selectedModelKeys: Array.from(selectedModelKeys).sort(),
         excludedCommonModelKeys: Array.from(excludedCommonModelKeys).sort(),
       };
-      await usageApi.saveModelsDevSyncConfig(config);
-      onSaved({ ...state, config });
+      onSaved(await usageApi.saveModelsDevSyncConfig(config));
       toast.success(t("usage.modelsDevAutoSync.selectionSaved"));
       onClose();
     } catch (saveError) {
@@ -256,7 +257,7 @@ function AutoSyncDialog({ state, onClose, onSaved }: AutoSyncDialogProps) {
           ) : error ? (
             <Notice
               tone="danger"
-              title={`${t("usage.modelsDevLoadError")}: ${String(error)}`}
+              title={`${t("usage.modelsDevLoadError", { source: "models.dev" })}: ${String(error)}`}
               actions={
                 <Button
                   variant="neutral"
@@ -336,6 +337,14 @@ function AutoSyncDialog({ state, onClose, onSaved }: AutoSyncDialogProps) {
                     {visible.map((entry) => {
                       const selected = effectiveSelectedKeys.has(entry.key);
                       const common = commonModelKeys.has(entry.key);
+                      const choice = choices.get(entry.normalizedId);
+                      const note = choice === "manual" || choice === "deleted"
+                        ? t(`usage.modelsDevAutoSync.${choice}`)
+                        : selected && choice && choice.key !== entry.key
+                          ? t("usage.modelsDevAutoSync.conflictPrice", {
+                              source: choice.key, input: choice.input, output: choice.output,
+                            })
+                          : undefined;
                       return (
                         <button
                           key={entry.key}
@@ -380,6 +389,14 @@ function AutoSyncDialog({ state, onClose, onSaved }: AutoSyncDialogProps) {
                             >
                               {entry.normalizedId}
                             </div>
+                            {note && (
+                              <div className="break-all text-caption text-warning-text">{note}</div>
+                            )}
+                            {state.importedKeys[entry.normalizedId] === entry.key && (
+                              <div className="text-caption text-fg-2">
+                                {t("usage.modelsDevAutoSync.activeSource", { source: entry.key })}
+                              </div>
+                            )}
                           </div>
                           <div className="flex shrink-0 gap-3 text-right">
                             {priceColumns(entry).map((column) => (
@@ -388,7 +405,7 @@ function AutoSyncDialog({ state, onClose, onSaved }: AutoSyncDialogProps) {
                                   {column.label}
                                 </div>
                                 <div className="font-mono text-caption">
-                                  ${formatPrice(column.value)}
+                                  {column.value === null ? "—" : `$${column.value}`}
                                 </div>
                               </div>
                             ))}
@@ -456,7 +473,7 @@ export function ModelsDevAutoSyncPanel() {
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: MODELS_DEV_SYNC_CONFIG_QUERY_KEY,
     queryFn: usageApi.getModelsDevSyncConfig,
-    staleTime: Number.POSITIVE_INFINITY,
+    staleTime: 0,
   });
 
   const updateCachedState = (state: ModelsDevSyncState) => {
@@ -467,8 +484,7 @@ export function ModelsDevAutoSyncPanel() {
     if (!data) return;
     setIsSaving(true);
     try {
-      await usageApi.saveModelsDevSyncConfig(config);
-      updateCachedState({ ...data, config });
+      updateCachedState(await usageApi.saveModelsDevSyncConfig(config));
     } catch (saveError) {
       toast.error(String(saveError));
     } finally {
@@ -480,17 +496,9 @@ export function ModelsDevAutoSyncPanel() {
     if (!data) return;
     setIsSyncing(true);
     try {
-      const result = await syncModelsDevPricing(data, true);
-      await Promise.all([
-        refetch(),
-        queryClient.invalidateQueries({ queryKey: usageKeys.all }),
-      ]);
-      toast.success(
-        t("usage.modelsDevAutoSync.syncSuccess", {
-          imported: result.imported,
-          changed: result.changed,
-        }),
-      );
+      const result = await usageApi.syncModelsDevPricing();
+      await refetch();
+      toast.success(t("usage.modelsDevAutoSync.syncSuccess", { ...result }));
     } catch (syncError) {
       await refetch();
       toast.error(
@@ -504,10 +512,11 @@ export function ModelsDevAutoSyncPanel() {
   const reloadLocalFile = async () => {
     setIsReloading(true);
     try {
-      await usageApi.getModelPricing();
+      await usageApi.reloadLocalPricing();
       await Promise.all([
         refetch(),
         queryClient.invalidateQueries({ queryKey: usageKeys.all }),
+        queryClient.invalidateQueries({ queryKey: usageKeys.pricing() }),
       ]);
       toast.success(t("usage.modelsDevAutoSync.localFileReloaded"));
     } catch (reloadError) {
@@ -689,6 +698,11 @@ export function ModelsDevAutoSyncPanel() {
           </div>
         </div>
 
+        {data.lastReport && (
+          <p className="text-xs leading-5 text-muted-foreground">
+            {t("usage.modelsDevAutoSync.syncSuccess", { ...data.lastReport })}
+          </p>
+        )}
         {data.config.lastSyncError && (
           <Notice
             tone="danger"

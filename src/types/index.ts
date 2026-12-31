@@ -11,6 +11,7 @@ export interface UsageDisplaySettings {
 }
 
 export interface Settings {
+  revision?: number;
   language?: string;
   theme?: string;
   usageDashboardRefreshIntervalMs?: number;

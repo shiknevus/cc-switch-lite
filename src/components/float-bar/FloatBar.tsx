@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { syncOutcome } from "@/lib/syncStatus";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ChevronDown,
   Check,
@@ -24,9 +24,8 @@ import { useSettings } from "@/hooks/useSettings";
 import { useMoneyFormat } from "@/hooks/useMoneyFormat";
 import { useRememberedChoice } from "@/components/usage/rememberedChoice";
 import { useRecentRequests, useUsageSummaryByApp } from "@/lib/query/usage";
-import { queryClient, settingsKeys } from "@/lib/query";
 import { fmtInt, formatHitRatePercent, formatTokensCompact, getLocaleFromLanguage } from "@/components/usage/format";
-import { pickSummary } from "@/components/usage/usageSummary";
+import { pickSummary, summaryCostText } from "@/components/usage/usageSummary";
 import { AppGlyph } from "@/components/shell/AppGlyph";
 import type { AppId } from "@/types";
 import { appName, RecentReadings, UsageReadings, useRequestReading } from "./Readings";
@@ -200,6 +199,8 @@ export function FloatBar() {
 
   // 计算当前范围内的数值
   const totalCostNum = summary ? parseFloat(summary.totalCost) || 0 : 0;
+  const formattedCost = (digits: number) => summaryCostText(summary, money(totalCostNum, digits), "—");
+  const costNotes = summary ? t("usage.summaryCostNotes", { ...summary }) : "";
   const totalTokensNum = summary?.realTotalTokens ?? 0;
   const totalReqsNum = summary?.totalRequests ?? 0;
   const input = summary?.totalInputTokens ?? 0;
@@ -218,6 +219,7 @@ export function FloatBar() {
       .map((item) => ({
         appType: item.appType,
         cost: parseFloat(item.summary.totalCost) || 0,
+        summary: item.summary,
         tokens: item.summary.realTotalTokens,
         requests: item.summary.totalRequests,
       }))
@@ -354,14 +356,10 @@ export function FloatBar() {
         setExpanded(false);
         setPanel(null);
       }
-      void queryClient.invalidateQueries({ queryKey: settingsKeys.all });
-    });
-    const preferences = listen("float-bar-settings-changed", () => {
-      void queryClient.invalidateQueries({ queryKey: settingsKeys.all });
+
     });
     return () => {
       void status.then((unlisten) => unlisten());
-      void preferences.then((unlisten) => unlisten());
     };
   }, []);
 
@@ -416,21 +414,15 @@ export function FloatBar() {
     void invoke("open_main_window_from_float");
   };
 
-  // 隐藏/关闭悬浮栏：立即响应隐藏，绝无任何等待
-  const handleHideBar = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    try {
-      const win = getCurrentWindow();
-      void win.hide();
-    } catch (err) {
-      console.debug("Float bar direct hide error:", err);
-    }
-    void invoke("toggle_float_bar", { enabled: false }).catch(() => {});
+  const hideBar = async () => {
+    // The native command hides the window after the preference commits.
+    await invoke("toggle_float_bar", { enabled: false });
+    return { message: t("floatBar.hideBar") };
   };
 
   const label = (key: string) => t(key, { lng: currentLang });
   const sessionStart = start ? new Date(start * 1000).toLocaleString(locale) : "";
-  const syncStatus = counts ? t("floatBar.syncStatus", counts) : "";
+  const syncStatus = counts ? t("floatBar.syncStatus", { ...counts }) : "";
   const hint = [label("floatBar.capsuleHint"), label("floatBar.wheel")].join(" · ");
   const rangeLabel = label(selected.name);
   const exact = (key: string, count: number) =>
@@ -451,7 +443,8 @@ export function FloatBar() {
     const start = rangeMode === "session" ? " " + sessionStart + " →" : "";
     const text = [
       `${appType ? appName(appType) : label("floatBar.allApps")} · ${rangeLabel}${start} ${new Date().toLocaleString(locale)}`,
-      `${label("usage.cost")} ${money(totalCostNum, 6)} ${currency} · ${exact("usage.tokens", totalTokensNum)} · ${exact("usage.totalRequests", totalReqsNum)}`,
+      `${label("usage.cost")} ${summaryCostText(summary, money(totalCostNum, 6) + " " + currency, label("usage.unpriced"))} · ${exact("usage.tokens", totalTokensNum)} · ${exact("usage.totalRequests", totalReqsNum)}`,
+      costNotes,
       tokenBreakdown,
       rates,
     ].join("\n");
@@ -463,11 +456,10 @@ export function FloatBar() {
       syncFailed();
       throw error;
     });
+    const outcome = syncOutcome(result);
     return {
-      message: t("usage.sessionSync.syncCompleted", {
-        imported: result.imported, files: result.filesScanned, errors: result.errors.length,
-      }),
-      warning: result.errors.length > 0,
+      message: t(outcome.key, outcome.values),
+      warning: outcome.warning,
     };
   };
 
@@ -500,7 +492,7 @@ export function FloatBar() {
         <span className="island-dot" />
         {appType && <AppGlyph app={appType as AppId} size={12} badgeClassName="hidden" />}
         <span className="island-mini-label">{rangeLabel}</span>
-        <span className="island-mini-cost">{placeholder ?? money(totalCostNum, 2)}</span>
+        <span className="island-mini-cost">{placeholder ?? formattedCost(2)}</span>
         <Cpu size={12} color="#64e1da" />
         <span>{placeholder ?? formatTokensCompact(totalTokensNum, locale)}</span>
       </div>
@@ -548,10 +540,10 @@ export function FloatBar() {
                 aria-label={label("floatBar.costTrend")}
                 onClick={() => toggleView("cost")}
                 onDoubleClick={(event) => event.stopPropagation()}
-                title={[label("floatBar.costTrend"), !placeholder && moneyTitle(totalCostNum, 6)].filter(Boolean).join(" · ")}
+                title={[label("floatBar.costTrend"), !placeholder && summaryCostText(summary, moneyTitle(totalCostNum, 6), label("usage.unpriced")), !placeholder && costNotes].filter(Boolean).join(" · ")}
               >
                 <Coins color="#4ade80" />
-                <span className="island-value">{placeholder ?? money(totalCostNum, 2)}</span>
+                <span className="island-value">{placeholder ?? formattedCost(2)}</span>
               </button>
               <button
                 type="button"
@@ -591,10 +583,10 @@ export function FloatBar() {
                   onDoubleClick={(event) => event.stopPropagation()}
                   onClick={() => toggleView("summary", app.appType)}
                   aria-label={t("floatBar.appDetails", { app: appName(app.appType) })}
-                  title={placeholder ?? `${t("floatBar.appDetails", { app: appName(app.appType) })}\n${money(app.cost, 2)} · ${formatTokensCompact(app.tokens, locale)} tokens · ${app.requests} ${reqUnit}`}
+                  title={placeholder ?? `${t("floatBar.appDetails", { app: appName(app.appType) })}\n${summaryCostText(app.summary, money(app.cost, 2), "—")} · ${formatTokensCompact(app.tokens, locale)} tokens · ${app.requests} ${reqUnit}`}
                 >
                   <AppGlyph app={app.appType as AppId} size={12} badgeClassName="hidden" />
-                  <span className="island-value">{placeholder ?? money(app.cost, 2)}</span>
+                  <span className="island-value">{placeholder ?? summaryCostText(app.summary, money(app.cost, 2), "—")}</span>
                 </button>
               ))}
             </div>
@@ -707,15 +699,14 @@ export function FloatBar() {
             <SlidersHorizontal />
             <span>{label("floatBar.dashboard")}</span>
           </button>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={handleHideBar}
+          <ActionButton
+            icon={<EyeOff />}
+            tabIndex={0}
             title={label("floatBar.hide")}
-          >
-            <EyeOff />
-            <span>{label("floatBar.hideBar")}</span>
-          </button>
+            caption={label("floatBar.hideBar")}
+            errorTitle={label("floatBar.hideFailed")}
+            action={hideBar}
+          />
         </div>
       ) : panelOpen && panel && (
         <section
@@ -736,7 +727,7 @@ export function FloatBar() {
           ) : panel.kind === "summary" ? (
             <UsageReadings
               appType={appType}
-              cost={placeholder ?? money(totalCostNum, 4)}
+              cost={placeholder ?? formattedCost(4)}
               tokens={placeholder ?? formatTokensCompact(totalTokensNum, locale)}
               requests={placeholder ?? fmtInt(totalReqsNum, locale) + " " + reqUnit}
               input={placeholder ?? formatTokensCompact(input, locale)}

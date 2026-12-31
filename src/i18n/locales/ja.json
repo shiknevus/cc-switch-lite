@@ -44,7 +44,7 @@
     "mini": "マウスを離すと費用とトークン数をミニバーに表示",
     "grip": "ミニバーをオフにして端のインジケーターに戻す",
     "miniDisabled": "固定を解除して自動非表示をオンにするとミニバーを切り替えられます",
-    "syncStatus": "前回の同期で {{imported}} 件追加、エラー {{errors}} 件",
+    "syncStatus": "直近のスキャン · 追加 {{imported}} 件、保留ファイル {{deferredFiles}} 件、エラー {{errors}} 件",
     "allApps": "すべてのクライアント",
     "appDetails": "{{app}} の使用量の詳細を表示",
     "details": "全クライアントの入力・出力・キャッシュヒット率・成功率を表示",
@@ -68,7 +68,8 @@
     "rangeTodayHint": "今日の午前0時からの使用量",
     "rangeSessionHint": "今から使用量を集計",
     "rangeSessionActiveHint": "集計開始は {{time}} です。クリックでリセットし、ホイールで切り替えると開始時刻を維持します。",
-    "nextPage": "次のページ"
+    "nextPage": "次のページ",
+    "hideFailed": "バーを閉じられませんでした。もう一度お試しください。"
   },
   "header": {
     "windowClose": "ウィンドウを閉じる",
@@ -266,7 +267,7 @@
       "configureTitle": "料金を自動同期するモデルを選択",
       "disabled": "無効",
       "enableConfirmAction": "自動同期を有効にする",
-      "enableConfirmMessage": "有効にすると、CC Switch の起動時に models.dev から選択したモデルの料金を定期的に更新します（最大 6 時間に 1 回）。同じモデル ID の内蔵料金と手動設定した料金は上書きされます。",
+      "enableConfirmMessage": "起動時に models.dev の公開カタログを取得します。前回の成功から 6 時間は自動取得しません。手動価格と削除指定は保持されます。",
       "enableConfirmTitle": "料金の自動同期を有効にしますか？",
       "enabled": "有効",
       "lastError": "前回の自動同期に失敗しました：{{error}}",
@@ -279,12 +280,16 @@
       "reloadLocalFile": "ファイルを再読み込み",
       "selectFiltered": "絞り込み結果を選択（{{count}}）",
       "selectedCount": "{{count}} モデルを選択中",
-      "selectionHint": "正規化後のモデル ID が同じ項目は一度だけインポートされます。",
+      "selectionHint": "入出力の両方の価格があるモデルのみ表示します。同じモデルは手動選択、新しいリリース、完全な ID の昇順で優先します。",
       "selectionSaved": "自動料金同期の選択を保存しました",
       "syncFailed": "料金同期に失敗しました：{{error}}",
       "syncNow": "今すぐ同期",
-      "syncSuccess": "料金同期が完了しました：{{imported}} モデルを確認、{{changed}} モデルを更新",
-      "title": "models.dev 料金の自動同期"
+      "syncSuccess": "採用 {{imported}} 件、更新 {{changed}} 件。手動 {{protected}}、削除済み {{deleted}}、重複 {{conflicts}}、価格不足 {{incomplete}}、掲載なし {{unavailable}} 件を除外。",
+      "title": "models.dev 料金の自動同期",
+      "manual": "手動で設定した料金を維持します。",
+      "deleted": "削除したモデルは同期しません。",
+      "activeSource": "現在の料金元 {{source}}",
+      "conflictPrice": "{{source}} を優先します。100 万トークンあたり入力 ${{input}}、出力 ${{output}}。"
     },
     "modelsDevDefaultHint": "最新リリース順に {{shown}} 件を表示しています（全 {{total}} 件）。キーワード入力で全件検索できます",
     "modelsDevHint": "手動入力の代わりに、{{source}} からモデル価格を選択できます",
@@ -324,7 +329,7 @@
     "pricing": {
       "cacheWrite": "キャッシュ書き込み",
       "commonIncluded": "よく使うモデルを含む",
-      "costHelp": "各リクエストのコストはモデル料金で計算します。新規入力・出力・キャッシュヒット・キャッシュ書き込みにそれぞれの単価を掛けて合計します。",
+      "costHelp": "クライアントの記録を優先します。推定額は入出力、キャッシュの読み書きと倍率で算出します。未設定の料金は合計に含まれません。",
       "costHelpTitle": "コストの計算方法",
       "deleteAria": "{{name}} の料金を削除",
       "editAria": "{{name}} の料金を編集",
@@ -353,23 +358,23 @@
       "actionEllipsis": "agy 使用量を再構築",
       "completed": "再構築完了: {{imported}} 件インポート、{{errors}} 件のエラー、{{skipped}} 件スキップ",
       "confirmAction": "バックアップして再構築",
-      "confirmMessage": "既存の Antigravity セッション明細と集計をクリアし、ローカルの セッションログとデータベースから再インポートします。\n\n削除されたログの履歴は失われます。",
+      "confirmMessage": "Antigravity の使用量を一時データベースで再構築します。検証後に復元ポイントを作成し、このソースの明細、集計、読み取り位置のみを置き換えます。他のソースと元のログは変更しません。",
       "confirmTitle": "Antigravity (agy) 使用量を再構築しますか？",
       "description": "ローカルの セッションログとデータベースから Antigravity (agy) セッション使用量を再構築",
       "failed": "Antigravity (agy) 使用量の再構築に失敗しました: {{error}}",
       "title": "Antigravity (agy) 使用量メンテナンス",
-      "warning": "再構築前にデータベースを自動でバックアップします。端末に記録が残っていない履歴は再インポートできません。"
+      "warning": "元データの検証後に復元ポイントを作成します。エラー、保留、履歴の不足、並行更新があれば再構築は中止します。"
     },
     "rebuildCodex": {
       "actionEllipsis": "Codex 使用量を再構築",
       "completed": "再構築完了：{{imported}} 件インポート、{{errors}} 件エラー、重複候補 {{suspected}} 件、保留ファイル {{deferred}} 件",
       "confirmAction": "バックアップして再構築",
-      "confirmMessage": "既存の Codex セッション明細と集計を削除し、ローカルの Codex ログから再インポートします。\n\n削除済みログの履歴は失われます。親 rollout がない fork は保留されます。",
+      "confirmMessage": "Codex の使用量を一時データベースで再構築します。検証後に復元ポイントを作成し、このソースの明細、集計、読み取り位置のみを置き換えます。他のソースと元のログは変更しません。",
       "confirmTitle": "Codex 使用量を再構築しますか？",
       "description": "ローカルの rollout ログから Codex セッション使用量を再構築します",
       "failed": "Codex 使用量の再構築に失敗しました：{{error}}",
       "title": "Codex 使用量メンテナンス",
-      "warning": "最初にデータベースを自動バックアップします。元の JSONL が削除済みの履歴は再インポートできません。"
+      "warning": "元データの検証後に復元ポイントを作成します。エラー、保留、履歴の不足、並行更新があれば再構築は中止します。"
     },
     "refreshInterval": "セッションログのスキャン間隔",
     "refreshMenu": {
@@ -396,7 +401,8 @@
     "sessionSync": {
       "syncCompleted": "同期完了：{{imported}} 件追加、{{files}} ファイルをスキャン、エラー {{errors}} 件",
       "syncFailed": "セッション使用量の同期に失敗しました：{{error}}",
-      "syncNow": "今すぐ同期"
+      "syncNow": "今すぐ同期",
+      "incomplete": "スキャンは未完了です。追加 {{imported}} 件、保留ファイル {{deferred}} 件、エラー {{errors}} 件です。今すぐ再試行できます。"
     },
     "sources": {
       "agyHelpTitle": "Antigravity (agy) 使用量メンテナンスとは",
@@ -417,7 +423,7 @@
     "speedHelpTitle": "出力速度",
     "speedSumHelp": "総出力トークン ÷ 総生成時間（リクエスト平均ではなく総量ベース）。",
     "speedSumHelpEstimated": "ルーティングデータがない場合のみログから推定（200 トークン以上）。Claude Code と Codex は最初のトークンを推定できたリクエストを優先し待ち時間を除外、それ以外は待ち時間を含むため低め",
-    "speedSumHelpRouted": "出力 100 トークン以上のリクエストのみ対象",
+    "speedSumHelpRouted": "成功した明細で初回トークン時刻があり、出力 100 トークン以上、生成 100 ms 以上、10,000 tok/s 以下のみ集計します。",
     "speedSumHelpTitle": "出力速度",
     "speedValue": "{{value}} tok/s",
     "startTime": "開始時刻",
@@ -464,6 +470,48 @@
       "autoLaunchHint": "自動起動を有効にすると、本アプリがシステムのスタートアップに登録されます。「サイレント起動」をオンにすると、起動時はトレイに常駐するだけでメインウィンドウは表示されません。手動でアイコンをダブルクリックして起動した場合は常にウィンドウが表示されます。",
       "trayHint": "メインウィンドウを閉じてもシステムトレイに常駐し、バックグラウンドで使用量の同期を継続します。トレイアイコンの左クリックでウィンドウを復元し、右クリックでメニューを開きます。"
     },
-    "withMultiplier": "倍率込み"
+    "withMultiplier": "倍率込み",
+    "staleData": "更新に失敗しました。{{time}} 時点のデータです。",
+    "queryFailed": "読み込めませんでした。再試行してください。",
+    "partialArchive": "アーカイブは日次合計のみです。1 日の一部だけを選択した日のアーカイブは集計と推移から除外しています。",
+    "cacheWrite1h": "うち 1 時間キャッシュ書き込み",
+    "costSource": "料金の根拠",
+    "origin": {
+      "native": "クライアントの記録",
+      "estimated": "モデル単価に基づく推定",
+      "legacy": "保存金額、根拠不明",
+      "free": "料金ゼロを確認済み",
+      "unknown": "料金情報が不足"
+    },
+    "nativeCost": "元の金額 (USD)",
+    "successHelp": "全リクエストのうち 2xx の割合です。成功として取り込んだセッションも含むため、プロキシの稼働率とは異なります。",
+    "noTimingSample": "対象となる計測データがありません。アーカイブ、短い出力、時刻の欠落などが原因です。",
+    "speedDenominator": "対象の出力 {{tokens}} トークン、所要時間 {{ms}} ms。",
+    "storage": {
+      "title": "ローカルデータと照合",
+      "help": "Lite のデータのみを照合します。明細、集計、他のアプリのファイルは変更しません。",
+      "retention": "Lite は直近 {{days}} 日間の明細を現地時間で保持します。古い明細は日別集計に置き換えます。元のログは変更しません。",
+      "inherited": "初回に通常版の履歴を読み取り専用で取り込みました。以後は通常版のデータベースと同期しません。",
+      "databasePath": "使用量データベース",
+      "pricingPath": "料金ファイル",
+      "restoreDir": "再構築の復元先",
+      "pending": "未計上の料金待ちリクエスト {{count}} 件",
+      "legacy": "過去の集計で個別照合ができない {{count}} 件は元の合計を保持します。",
+      "unverifiedReplays": "集計済みの可能性があり追加しなかった項目 {{count}} 件",
+      "agyOverlap": "Antigravity の新旧記録に重複の可能性 {{count}} 件",
+      "fallbackPairs": "セッション ID 不明の推定ペア {{count}} 件はプロキシ側のみ計上",
+      "examples": "照合用にローカル ID を最大 10 件表示します。",
+      "scanIssues": "前回のスキャンで未完了のソース",
+      "scanIssue": "{{source}} · 保留ファイル {{deferredFiles}} 件、エラー {{errors}} 件",
+      "deferred": "書き込み中のファイル、または全体を読み取れないファイルがあります。書き込み完了後に再試行してください。"
+    },
+    "archivedHoursUnavailable": "時間別の明細がないため、アーカイブした日全体を選択してください。",
+    "summaryCostNotes": "概算（≈）{{estimatedRequests}} 件、料金待ちで未計上（*）{{unpricedRequests}} 件、過去の料金を確認できないもの {{legacyCostRequests}} 件。"
+  },
+  "tray": {
+    "show": "メインウィンドウを表示",
+    "toggle": "デスクトップバーの表示を切り替え",
+    "sync": "使用量を今すぐ同期",
+    "quit": "CC Switch Lite を終了"
   }
 }

@@ -10,9 +10,7 @@ import { appName } from "./Readings";
 type Metric = "cost" | "tokens";
 
 function reading(row: DailyStats, metric: Metric) {
-  // totalTokens in the trend API excludes cache reads and writes.
-  return metric === "cost" ? Number(row.totalCost) || 0 :
-    row.totalInputTokens + row.totalOutputTokens + row.totalCacheReadTokens + row.totalCacheCreationTokens;
+  return metric === "cost" ? Number(row.totalCost) || 0 : row.totalTokens;
 }
 
 export function Trend({ range, metric, appType }: {
@@ -43,7 +41,7 @@ export function Trend({ range, metric, appType }: {
   // Both hourly and calendar buckets are returned as local RFC 3339 timestamps.
   const seconds = count > 1
     ? (Date.parse(rows[1].date) - Date.parse(rows[0].date)) / 1000 : 1;
-  const day = all || seconds >= 23 * 3600;
+  const day = rows[0]?.calendarDay ?? all;
   const stamp = (date: string) => day ? date.slice(5, 10).replace("-", "/") :
     date.slice(11, seconds < 60 ? 19 : 16);
   const step = day ? t("floatBar.dayStep") : seconds >= 60
@@ -53,7 +51,8 @@ export function Trend({ range, metric, appType }: {
   const x = (i: number) => count === 1 ? 500 : i * 1000 / (count - 1);
   const y = (i: number) => 46 - (values[i] / (max || 1)) * 42;
   const line = values.map((_, i) => x(i).toFixed(2) + "," + y(i).toFixed(2)).join(" ");
-  const message = pending ? "…" : isError ? t("floatBar.trendFailed") : t("usage.noData");
+  const message = pending ? "…" : isError ? t("floatBar.trendFailed") :
+    rows.some((row) => row.partialArchive) ? t("usage.archivedHoursUnavailable") : t("usage.noData");
 
   return (
     <div className="island-trend" data-metric={metric}>

@@ -1601,13 +1601,17 @@ fn fill_seen_pi_reasoning_effort(
     // Keep normal backfills as primary-key lookups. The semantic
     // fallback is only needed for legacy IDs migrated by Pi.
     let changed = if request_seen {
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE proxy_request_logs SET reasoning_effort = ?1
              WHERE data_source = ?2 AND reasoning_effort IS NULL AND request_id = ?3",
-            rusqlite::params![effort, flavor.data_source, record.request_id],
         )?
+        .execute(rusqlite::params![
+            effort,
+            flavor.data_source,
+            record.request_id
+        ])?
     } else {
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE proxy_request_logs SET reasoning_effort = ?1
              WHERE data_source = ?2 AND reasoning_effort IS NULL
                AND request_id IN (
@@ -1615,13 +1619,13 @@ fn fill_seen_pi_reasoning_effort(
                    WHERE data_source = ?2 AND semantic_id = ?3
                      AND (?4 = 0 OR has_entry_id = 0)
                )",
-            rusqlite::params![
-                effort,
-                flavor.data_source,
-                record.semantic_id,
-                record.has_entry_id
-            ],
         )?
+        .execute(rusqlite::params![
+            effort,
+            flavor.data_source,
+            record.semantic_id,
+            record.has_entry_id
+        ])?
     };
     Ok(changed > 0)
 }
@@ -1686,8 +1690,7 @@ fn insert_pi_record(
             Decimal::ZERO,
         ));
 
-    let changed = conn
-        .execute(
+    let changed = conn.prepare_cached(
             "INSERT OR IGNORE INTO proxy_request_logs (
             request_id, provider_id, app_type, model, request_model, pricing_model,
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
@@ -1695,11 +1698,12 @@ fn insert_pi_record(
             input_cost_usd, output_cost_usd, cache_read_cost_usd,
             cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
-            provider_type, is_streaming, cost_multiplier, created_at, data_source, reasoning_effort
+            provider_type, is_streaming, cost_multiplier, created_at, data_source, reasoning_effort, cost_origin, native_cost_usd
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-            ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
-        )",
+            ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
+        )"
+            )?.execute(
             rusqlite::params![
                 record.request_id,
                 record.provider_id,
@@ -1728,6 +1732,8 @@ fn insert_pi_record(
                 record.created_at,
                 flavor.data_source,
                 record.reasoning_effort,
+                if !self_priced {"native"} else if costs.is_some_and(|c|c.4.is_zero()) {"free"} else if costs.is_some() {"estimated"} else {"unknown"},
+                reported.map(|v|v.4.to_string()),
             ],
         )
         .map_err(|error| {

@@ -42,24 +42,7 @@ type RequestLogsKey = {
 // Query keys
 export const usageKeys = {
   all: ["usage"] as const,
-  summary: (
-    preset: UsageRangeSelection["preset"],
-    customStartDate: number | undefined,
-    customEndDate: number | undefined,
-    filters?: UsageScopeFilters,
-    liveEndTime?: boolean,
-  ) =>
-    [
-      ...usageKeys.all,
-      "summary",
-      preset,
-      customStartDate ?? 0,
-      customEndDate ?? 0,
-      liveEndTime ?? false,
-      filters?.appType ?? null,
-      filters?.providerName ?? null,
-      filters?.model ?? null,
-    ] as const,
+  storage: () => [...usageKeys.all, "storage"] as const,
   summaryByApp: (
     preset: UsageRangeSelection["preset"],
     customStartDate: number | undefined,
@@ -156,7 +139,7 @@ export const usageKeys = {
     ] as const,
   detail: (requestId: string) =>
     [...usageKeys.all, "detail", requestId] as const,
-  pricing: () => [...usageKeys.all, "pricing"] as const,
+  pricing: () => ["model-pricing"] as const,
 };
 
 /** 把 UI 侧的 "all" 哨兵归一成 undefined（后端语义：不过滤）。 */
@@ -171,36 +154,6 @@ function normalizeScopeFilters(filters?: UsageScopeFilters): UsageScopeFilters {
 // Hooks
 // 统计类查询都带 keepPreviousData：换筛选、时间范围、翻页时先留着上一份数据，
 // 新数据到了再换，不让指标闪成「…」、请求日志表塌成骨架。
-export function useUsageSummary(
-  range: UsageRangeSelection,
-  filters?: UsageScopeFilters,
-  options?: UsageQueryOptions,
-) {
-  const effective = normalizeScopeFilters(filters);
-  return useQuery({
-    queryKey: usageKeys.summary(
-      range.preset,
-      range.customStartDate,
-      range.customEndDate,
-      effective,
-      range.liveEndTime,
-    ),
-    queryFn: () => {
-      const { startDate, endDate } = resolveUsageRange(range);
-      return usageApi.getUsageSummary(
-        startDate,
-        endDate,
-        effective.appType,
-        effective.providerName,
-        effective.model,
-      );
-    },
-    placeholderData: keepPreviousData,
-    refetchInterval: options?.refetchInterval ?? DEFAULT_REFETCH_INTERVAL_MS,
-    refetchIntervalInBackground: options?.refetchIntervalInBackground ?? false,
-  });
-}
-
 export function useUsageSummaryByApp(
   range: UsageRangeSelection,
   filters?: Pick<UsageScopeFilters, "providerName" | "model">,
@@ -276,6 +229,18 @@ export function useUsageFirstDate(
     placeholderData: keepPreviousData,
     refetchInterval: options?.refetchInterval ?? DEFAULT_REFETCH_INTERVAL_MS,
     refetchIntervalInBackground: options?.refetchIntervalInBackground ?? false,
+  });
+}
+
+export function useUsageFilterOptions(range: UsageRangeSelection, filters?: UsageScopeFilters) {
+  const { appType, providerName } = normalizeScopeFilters(filters);
+  return useQuery({
+    queryKey: [...usageKeys.all, "filters", range, appType, providerName],
+    queryFn: () => {
+      const { startDate, endDate } = resolveUsageRange(range);
+      return usageApi.getUsageFilterOptions(startDate, endDate, appType, providerName);
+    },
+    refetchInterval: false,
   });
 }
 
@@ -431,6 +396,7 @@ export function useUpdateModelPricing() {
         params.cacheCreationCost,
       ),
     onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: usageKeys.pricing() });
       queryClient.invalidateQueries({ queryKey: usageKeys.all });
     },
   });
@@ -442,6 +408,7 @@ export function useDeleteModelPricing() {
   return useMutation({
     mutationFn: (modelId: string) => usageApi.deleteModelPricing(modelId),
     onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: usageKeys.pricing() });
       queryClient.invalidateQueries({ queryKey: usageKeys.all });
     },
   });

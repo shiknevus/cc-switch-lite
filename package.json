@@ -7,8 +7,10 @@
     "dev": "pnpm tauri dev",
     "build": "pnpm tauri build",
     "tauri": "tauri",
-    "dev:renderer": "vite",
-    "build:renderer": "vite build",
+    "dev:renderer": "vite --config vite.config.ts",
+    "build:renderer": "vite build --config vite.config.ts",
+    "test": "node --test tests/frontend.test.cjs",
+    "check:version": "node scripts/check-version.cjs",
     "typecheck": "tsc -b"
   },
   "keywords": [],

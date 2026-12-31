@@ -262,12 +262,13 @@ fn sync_file(
             find_model_pricing(&tx, &record.model).as_ref(),
             Decimal::ONE,
         );
-        tx.execute(
+        tx.prepare_cached(
             "INSERT OR IGNORE INTO proxy_request_logs (
             request_id, provider_id, app_type, model, request_model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, session_id, provider_type, is_streaming, cost_multiplier, created_at, data_source, input_token_semantics
-        ) VALUES (?1, ?17, 'copilot', ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?15, ?16, 200, ?12, 'copilot_session', 1, '1', ?13, 'copilot_session', ?14)",
+        ) VALUES (?1, ?17, 'copilot', ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?15, ?16, 200, ?12, 'copilot_session', 1, '1', ?13, 'copilot_session', ?14)"
+            )?.execute(
             rusqlite::params![
                 record.request,
                 record.model,
